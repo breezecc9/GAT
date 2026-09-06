@@ -1,15 +1,16 @@
 import os.path
+import time
+from collections import defaultdict
 from typing import Literal
+
 import numpy as np
 import pandas as pd
-from torch.utils.data import Dataset
-from sklearn.model_selection import train_test_split
 import torch
 from rdkit import Chem
 from rdkit.Chem import rdFingerprintGenerator
+from sklearn.model_selection import train_test_split
+from torch.utils.data import Dataset
 from torch_geometric.data import Batch, Data
-import time
-from collections import defaultdict
 
 
 class Timer:
@@ -22,79 +23,130 @@ class Timer:
         self.elapsed = self.end - self.start
 
 
-class DrugDataset:
-    """Molecule graph store: one ``Data`` per drug.
-
-    Graphs are built from ``raw/drug.csv`` on first access, cached as a plain
-    list in ``processed/drug.pt``. Integer indexing returns a single ``Data``;
-    tensor indexing returns a collated ``Batch`` (pure list lookups, no PyG
-    dataset machinery).
-    """
-
-    def __init__(self, root):
-        self.root = root
-        cache_path = os.path.join(root, "processed", "drug.pt")
-        graphs = None
-        if os.path.exists(cache_path):
-            loaded = torch.load(cache_path, weights_only=False)
-            if isinstance(loaded, list):
-                graphs = loaded
-        if graphs is None:
-            print("Processing drug graphs ...")
-            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-            df = pd.read_csv(os.path.join(root, "raw", "drug.csv"))
-            graphs = [smiles_to_graph(smile) for smile in df["smile"]]
-            torch.save(graphs, cache_path)
-        self.graphs = graphs
-
-    def __len__(self):
-        return len(self.graphs)
-
-    def to(self, device):
-        self.graphs = [g.to(device) for g in self.graphs]
-        return self
-
-    def __getitem__(self, idx):
-        if isinstance(idx, torch.Tensor):
-            return Batch.from_data_list([self.graphs[int(i)] for i in idx.tolist()])
-        return self.graphs[idx]
+def load_drug_set(root):
+    cache_path = os.path.join(root, "processed", "drug.pt")
+    if os.path.exists(cache_path):
+        loaded = torch.load(cache_path, weights_only=False)
+        if isinstance(loaded, list):
+            return loaded
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    df = pd.read_csv(os.path.join(root, "raw", "drug.csv"))
+    data_list = [smiles_to_graph(smile) for smile in df["smile"]]
+    torch.save(data_list, cache_path)
+    return data_list
 
 
-class InteractionDataset(Dataset):
-    """Positive + negative pairs pre-generated at split time.
-
-    Reads ``raw/{type}-itc.csv`` (columns drug1, drug2, label) written by
-    ``split_data`` and caches the index tensors under
-    ``processed/{type}-itc.pt`` on first access.
-    """
-
+class ItcDataset(Dataset):
     def __init__(
         self,
         root,
         type: Literal["train", "val", "test"] = "train",
+        neg_ratio: int = 1,
+        seed: int = 42,
+        drug_set=None,
     ):
         super().__init__()
-        cache_path = os.path.join(root, "processed", f"{type}-itc.pt")
-        if not os.path.exists(cache_path):
+        self.root = root
+        self.type = type
+        self.neg_ratio = neg_ratio
+        self.drug_set = drug_set if drug_set is not None else load_drug_set(root)
+        self.n_drugs = len(self.drug_set)
+
+        if type == "train":
+            self._load_train_pos()
+            self._build_sampler()
+            # 读取 train 时不进行负采样，由训练流程在每次 epoch 前调用 resample
+            self.d1 = self.ph
+            self.d2 = self.pt
+            self.y = torch.ones(len(self.ph), dtype=torch.long)
+        else:
+            self._load_eval_sample(seed)
+
+    def _read_itc(self, split):
+        df = pd.read_csv(os.path.join(self.root, "raw", f"{split}-itc.csv"))
+        return (
+            torch.from_numpy(df["drug1"].to_numpy(dtype=np.int64).copy()).long(),
+            torch.from_numpy(df["drug2"].to_numpy(dtype=np.int64).copy()).long(),
+            torch.from_numpy(df["label"].to_numpy(dtype=np.int64).copy()).long(),
+        )
+
+    def _load_train_pos(self):
+        cache_path = os.path.join(self.root, "processed", "train-pos.pt")
+        if os.path.exists(cache_path):
+            self.ph, self.pt, self.pr = torch.load(cache_path, weights_only=False)
+        else:
+            self.ph, self.pt, self.pr = self._read_itc("train")
             os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-            df = pd.read_csv(os.path.join(root, "raw", f"{type}-itc.csv"))
-            tensors = (
-                torch.from_numpy(df["drug1"].to_numpy(dtype=np.int64)).long(),
-                torch.from_numpy(df["drug2"].to_numpy(dtype=np.int64)).long(),
-                torch.from_numpy(df["label"].to_numpy(dtype=np.int64)).long(),
-            )
-            torch.save(tensors, cache_path)
-        self.d1, self.d2, self.y = torch.load(cache_path, weights_only=False)
+            torch.save((self.ph, self.pt, self.pr), cache_path)
+        self.n_pos = len(self.ph)
+
+    def _build_sampler(self):
+        pos_df = pd.read_csv(os.path.join(self.root, "raw", "pos-itc.csv"))
+        fph = pos_df["drug1"].to_numpy(dtype=np.int64)
+        fpt = pos_df["drug2"].to_numpy(dtype=np.int64)
+        fpr = pos_df["label"].to_numpy(dtype=np.int64)
+        (
+            self.p_corrupt_head,
+            self.n_rel,
+            self.pos_codes,
+        ) = _build_sampler_context(fph, fpt, fpr, self.n_drugs)
+
+    def resample(self, seed):
+        nh, nt = _sample_neg_triples(
+            self.ph.numpy(),
+            self.pt.numpy(),
+            self.pr.numpy(),
+            self.n_drugs,
+            self.pos_codes,
+            self.p_corrupt_head,
+            self.n_rel,
+            self.neg_ratio,
+            seed,
+        )
+        self.d1 = torch.cat([self.ph, torch.from_numpy(nh).long()])
+        self.d2 = torch.cat([self.pt, torch.from_numpy(nt).long()])
+        self.y = torch.cat(
+            [
+                torch.ones(len(self.ph), dtype=torch.long),
+                torch.zeros(len(nh), dtype=torch.long),
+            ]
+        )
+
+    def _load_eval_sample(self, seed):
+        cache_path = os.path.join(self.root, "processed", f"{self.type}-itc.pt")
+        if os.path.exists(cache_path):
+            payload = torch.load(cache_path, weights_only=False)
+            if len(payload) == 4:
+                n_pos, d1, d2, y = payload
+                if len(d1) == n_pos * (1 + self.neg_ratio):
+                    self.d1, self.d2, self.y = d1, d2, y
+                    self.n_pos = n_pos
+                    return
+        # val/test 初始化时即负采样并固定，缓存正样本与首次初始化时的负样本
+        self.ph, self.pt, self.pr = self._read_itc(self.type)
+        self._build_sampler()
+        self.resample(seed)
+        self.n_pos = len(self.ph)
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        torch.save((self.n_pos, self.d1, self.d2, self.y), cache_path)
 
     def __len__(self):
         return len(self.y)
 
     def __getitem__(self, idx):
-        return self.d1[idx], self.d2[idx], self.y[idx]
+        return (
+            self.drug_set[int(self.d1[idx])],
+            self.drug_set[int(self.d2[idx])],
+            self.y[idx],
+        )
 
     def collate_fn(self, batch):
         d1, d2, labels = zip(*batch)
-        return torch.stack(d1), torch.stack(d2), torch.stack(labels)
+        return (
+            Batch.from_data_list(d1),
+            Batch.from_data_list(d2),
+            torch.stack(labels),
+        )
 
 
 ATOMS = [
@@ -142,14 +194,12 @@ ATOMS = [
 def split_data(
     split_type: Literal["random", "cluster"] = "random",
     ratio_tuple: tuple[float, float, float] = (0.6, 0.2, 0.2),
-    neg_ratio: int = 1,
     seed=42,
 ):
     base_dir = os.path.join("./split-data", split_type + "-" + str(seed), "raw")
     os.makedirs(base_dir, exist_ok=True)
     _pre_process(base_dir)
     if split_type == "random":
-        _sample_neg(base_dir, neg_ratio, seed)
         _split_drugbank_random(base_dir, ratio_tuple, seed)
     else:
         raise TypeError()
@@ -184,60 +234,29 @@ def _pre_process(base_dir):
     )
 
 
-def _load_data_statistics(all_pos_tuples):
-
-    print("Loading data statistics ...")
-    statistics = {}
-    statistics["H_WITH_TR"] = defaultdict(set)
-    statistics["T_WITH_HR"] = defaultdict(set)
-    statistics["R_COUNT"] = defaultdict(float)
-    statistics["H_WITH_R"] = defaultdict(set)
-    statistics["T_WITH_R"] = defaultdict(set)
-
-    for h, t, r in all_pos_tuples:
-        statistics["H_WITH_TR"][(t, r)].add(h)
-        statistics["T_WITH_HR"][(h, r)].add(t)
-        statistics["R_COUNT"][r] += 1.0
-        statistics["H_WITH_R"][r].add(h)
-        statistics["T_WITH_R"][r].add(t)
-
-    print("getting data statistics done!")
-    return statistics
-
-
-def _sample_neg(base_dir, neg_ratio: int = 1, seed=42):
-    """Generates neg_ratio negatives per positive, written to ``neg-itc.csv``.
-
-    Vectorized TransH-style sampling: corrupt head or tail with per-relation
-    probability, rejecting draws that duplicate an existing positive triple.
-    Each row keeps ``src``, the positional index of its anchor positive in
-    ``pos-itc.csv``, so the split step can bind it to the same fold.
-    """
-    n_drugs = len(pd.read_csv(os.path.join(base_dir, "drug.csv")))
-    pos = pd.read_csv(os.path.join(base_dir, "pos-itc.csv"))
-    ph = pos["drug1"].to_numpy(dtype=np.int64)
-    pt = pos["drug2"].to_numpy(dtype=np.int64)
-    pr = pos["label"].to_numpy(dtype=np.int64)
-    stats = _load_data_statistics(list(zip(ph.tolist(), pt.tolist(), pr.tolist())))
+def _build_sampler_context(ph, pt, pr, n_drugs):
+    n_rel = int(pr.max()) + 1 if len(pr) else 0
+    h_with_r = defaultdict(set)
+    t_with_r = defaultdict(set)
+    for h, t, r in zip(ph.tolist(), pt.tolist(), pr.tolist()):
+        h_with_r[r].add(h)
+        t_with_r[r].add(t)
     p_corrupt_head = {
-        r: len(stats["T_WITH_R"][r])
-        / (len(stats["H_WITH_R"][r]) + len(stats["T_WITH_R"][r]))
-        for r in stats["R_COUNT"]
+        r: len(t_with_r[r]) / (len(h_with_r[r]) + len(t_with_r[r]))
+        for r in h_with_r.keys() | t_with_r.keys()
     }
-    n_rel = int(pr.max()) + 1
+    pos_codes = np.unique((ph * n_drugs + pt) * n_rel + pr)
+    return p_corrupt_head, n_rel, pos_codes
 
-    def code(h, t, r):
-        return (h * n_drugs + t) * n_rel + r
 
-    pos_codes = np.unique(code(ph, pt, pr))
+def _sample_neg_triples(ph, pt, pr, n_drugs, pos_codes, p_corrupt_head, n_rel, neg_ratio, seed):
     rng = np.random.default_rng(seed)
     h = np.repeat(ph, neg_ratio)
     t = np.repeat(pt, neg_ratio)
     r = np.repeat(pr, neg_ratio)
-    rel_max = int(r.max()) + 1 if len(r) else 0
-    p_arr = np.full(rel_max, 0.5)
+    p_arr = np.full(n_rel, 0.5)
     for ri, pv in p_corrupt_head.items():
-        if int(ri) < rel_max:
+        if int(ri) < n_rel:
             p_arr[int(ri)] = pv
     corrupt_head = rng.random(len(h)) < p_arr[r]
     nh = rng.integers(0, n_drugs, size=len(h), dtype=np.int64)
@@ -245,7 +264,7 @@ def _sample_neg(base_dir, neg_ratio: int = 1, seed=42):
     nt = np.where(corrupt_head, t, nt)
     nh = np.where(corrupt_head, nh, h)
     for _ in range(64):
-        bad = np.isin(code(nh, nt, r), pos_codes)
+        bad = np.isin((nh * n_drugs + nt) * n_rel + r, pos_codes)
         m = int(bad.sum())
         if not m:
             break
@@ -254,15 +273,12 @@ def _sample_neg(base_dir, neg_ratio: int = 1, seed=42):
         nt[bad] = np.where(~corrupt_head[bad], cand, nt[bad])
     else:
         raise RuntimeError("negative sampling failed to converge")
-    src = np.repeat(np.arange(len(ph), dtype=np.int64), neg_ratio)
-    pd.DataFrame({"src": src, "drug1": nh, "drug2": nt}).to_csv(
-        os.path.join(base_dir, "neg-itc.csv"), index=False
-    )
+    return nh, nt
+
 
 
 def _split_drugbank_random(base_dir, ratio_tuple, seed):
     itc = pd.read_csv(os.path.join(base_dir, "pos-itc.csv"))
-    neg = pd.read_csv(os.path.join(base_dir, "neg-itc.csv"))
     temp, test = train_test_split(
         itc, train_size=1 - ratio_tuple[2], random_state=seed, stratify=itc["label"]
     )
@@ -272,14 +288,12 @@ def _split_drugbank_random(base_dir, ratio_tuple, seed):
         random_state=seed,
         stratify=temp["label"],
     )
-
     for name, part in [("train", train), ("val", val), ("test", test)]:
         pos_part = part[["drug1", "drug2"]].copy()
         pos_part["label"] = 1
-        neg_part = neg[neg["src"].isin(part.index)][["drug1", "drug2"]].copy()
-        neg_part["label"] = 0
-        merged = pd.concat([pos_part, neg_part], ignore_index=True)
-        merged.to_csv(os.path.join(base_dir, f"{name}-itc.csv"), index=False)
+        part[["drug1", "drug2", "label"]].to_csv(
+                os.path.join(base_dir, f"{name}-itc.csv"), index=False
+            )
 
 
 def _one_hot_encoding(x, allowable_set):
@@ -369,7 +383,4 @@ def smiles_to_graph(smiles):
     return Data(x=x, edge_index=edge_index, edge_attr=edge_attr, graph_attr=graph_attr)
 
 
-__all__ = ["Timer", "split_data"]
-
-if __name__ == "__main__":
-    split_data()
+__all__ = ["ItcDataset", "Timer", "load_drug_set", "split_data"]

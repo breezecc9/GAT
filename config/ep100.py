@@ -8,16 +8,16 @@ class EP100(BaseConfig):
 class BN4_EP100(EP100):
     block_num = 4
     itc_batch_size = 512
+    num_workers = 0
 
-class BN4_EP100__(EP100):
+class BN4_EP100_GAT(EP100):
     block_num = 4
-    itc_batch_size = 1024
+    itc_batch_size = 512
+    num_workers = 0
+
+# class BN4_EP100(EP100):
+#     block_num = 4
+#     itc_batch_size = 1024
 
 
-class BN4_EP100_(EP100):
-    block_num = 4
-    itc_batch_size = 1024
-    d_model = 128
-
-
-__all__ = ["BN4_EP100"]
+__all__ = ["BN4_EP100_GAT"]

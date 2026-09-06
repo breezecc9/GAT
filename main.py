@@ -34,12 +34,6 @@ def main():
         help="split ratio for train/val/test (default: 0.7 0.1 0.2)",
     )
     p_split.add_argument(
-        "--neg-ratio",
-        type=int,
-        default=1,
-        help="negatives sampled per positive at split time (default: 1)",
-    )
-    p_split.add_argument(
         "--seed",
         type=int,
         default=42,
@@ -49,7 +43,6 @@ def main():
         func=lambda args: split_data(
             split_type=args.split_type,
             ratio_tuple=args.ratio_tuple,
-            neg_ratio=args.neg_ratio,
             seed=args.seed,
         )
     )

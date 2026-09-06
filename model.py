@@ -1,133 +1,9 @@
-from typing import Literal
-
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch_geometric.data import Data
-from torch_geometric.nn import GCNConv
+from torch_geometric.nn import Set2Set
+from torch_geometric.nn.conv import GATv2Conv
 from torch_geometric.utils import add_self_loops, scatter, softmax
-
-
-class EdgeGATv2Conv(nn.Module):
-    def __init__(
-        self,
-        d_model: int,
-        dropout: float = 0.2,
-        negative_slope: float = 0.2,
-        add_self_loops: bool = True,
-        fill_value: float = 0.0,
-    ):
-        super().__init__()
-        self.d_model = d_model
-        self.negative_slope = negative_slope
-        self.add_self_loops = add_self_loops
-        self.fill_value = fill_value
-
-        self.lin_src = nn.Linear(d_model, d_model)
-        self.lin_dst = nn.Linear(d_model, d_model)
-        self.lin_edge = nn.Linear(d_model, d_model)
-
-        self.cat_proj = nn.Linear(d_model * 3, 1, bias=False)
-
-        self.dropout = nn.Dropout(dropout)
-        self.reset_parameters()
-
-    def reset_parameters(self):
-        nn.init.xavier_uniform_(self.lin_src.weight)
-        nn.init.xavier_uniform_(self.lin_dst.weight)
-        nn.init.xavier_uniform_(self.lin_edge.weight)
-        nn.init.xavier_uniform_(self.cat_proj.weight)
-
-    def forward(self, x, edge_index, edge_attr):
-
-        if self.add_self_loops:
-            edge_index, edge_attr = add_self_loops(
-                edge_index, edge_attr, fill_value=self.fill_value, num_nodes=x.size(0)
-            )
-
-        N = x.size(0)
-        src_idx, dst_idx = edge_index[0], edge_index[1]
-
-        h_src = self.lin_src(x[src_idx])  # (E, d_model)
-        h_dst = self.lin_dst(x[dst_idx])  # (E, d_model)
-        h_edge = self.lin_edge(edge_attr)  # (E, d_model)
-
-        concat = torch.cat([h_src, h_dst, h_edge], dim=-1)
-        concat = F.leaky_relu(concat, self.negative_slope)
-        attn_score = self.cat_proj(concat)
-
-        alpha = softmax(attn_score, dst_idx, num_nodes=N)
-        alpha = self.dropout(alpha)
-
-        out = h_src * alpha
-
-        out = scatter(out, dst_idx, dim=0, dim_size=N, reduce="sum")
-
-        return out
-
-
-class GATv2Layer(nn.Module):
-    def __init__(self, d_model: int, dropout: float = 0.1):
-        super().__init__()
-        self.gat = EdgeGATv2Conv(d_model=d_model, dropout=dropout)
-        self.ffn = FFN(d_model=d_model, dp_r=dropout)
-        self.norm1 = nn.LayerNorm(d_model)
-        self.norm2 = nn.LayerNorm(d_model)
-
-    def forward(self, x, edge_index, edge_attr):
-        x = x + self.gat(self.norm1(x), edge_index, edge_attr)
-        x = x + self.ffn(self.norm2(x))
-        return x
-
-
-class AttnGIN(nn.Module):
-    def __init__(self, d_model, dp_r, heads):
-        super().__init__()
-        self.d_model = d_model
-        self.dp_r = dp_r
-        self.heads = heads
-
-        assert d_model % heads == 0, (
-            f"d_model {d_model} must be divisible by heads {heads}"
-        )
-        self.head_dim = d_model // heads
-
-        self.msg_proj = nn.Linear(d_model * 2, d_model)
-        self.q_proj = nn.Linear(d_model, d_model)
-        self.k_proj = nn.Linear(d_model, d_model)
-        self.v_proj = nn.Linear(d_model, d_model)
-        self.out_proj = nn.Linear(d_model, d_model)
-        self.node_proj = nn.Linear(d_model, d_model)
-        self.eps = nn.Parameter(torch.zeros(1))
-        self.dropout_a = nn.Dropout(dp_r)
-        self.dropout_o = nn.Dropout(dp_r)
-
-    def forward(self, x, edge_index, edge_attr):
-        # E:edge num, M:model dim, H:head num, D:head dim, N:node num
-        x_j = x[edge_index[0]]  # E,M
-        x_i = x[edge_index[1]]  # E,M
-        msg_input = self.msg_proj(torch.cat([x_j, edge_attr], dim=-1))  # E,2M -> E,M
-
-        q: torch.Tensor = self.q_proj(x_i).reshape(
-            -1, self.heads, self.head_dim
-        )  # E,H,D
-        k: torch.Tensor = self.k_proj(msg_input).reshape(
-            -1, self.heads, self.head_dim
-        )  # E,H,D
-        v: torch.Tensor = self.v_proj(msg_input).reshape(
-            -1, self.heads, self.head_dim
-        )  # E,H,D
-        attn_score = torch.einsum("ehd,ehd->eh", q, k) / (self.head_dim**0.5)  # E,H
-        alpha = softmax(attn_score, edge_index[1], dim=0)
-        alpha = self.dropout_a(alpha)
-        weighted_v = torch.einsum("eh,ehd->ehd", alpha, v).reshape(
-            -1, self.d_model
-        )  # E,M
-        agg = self.out_proj(
-            scatter(weighted_v, edge_index[1], dim=0, dim_size=x.size(0), reduce="sum")
-        )
-        out = (1 + self.eps) * self.node_proj(x) + agg
-        return self.dropout_o(out)
 
 
 class FFN(nn.Module):
@@ -137,223 +13,235 @@ class FFN(nn.Module):
         if d_ff is None:
             d_ff = d_model * 4
         self.d_ff = d_ff
-        self.up1 = nn.Linear(d_model, d_ff, False)
-        self.up2 = nn.Linear(d_model, d_ff, False)
+        self.up1 = nn.Linear(d_model, d_ff)
+        self.up2 = nn.Linear(d_model, d_ff)
         self.down = nn.Linear(d_ff, d_model)
         self.act = nn.SiLU()
         self.dropout = nn.Dropout(dp_r)
 
     def forward(self, x):
         x = self.act(self.up1(x)) * self.up2(x)
-        x = self.down(x)
-        return self.dropout(x)
+        x = self.dropout(x)
+        return self.down(x)
 
 
-class AttnGINTransformerLayer(nn.Module):
-    def __init__(self, d_model, dp_r, heads):
+class MLP(nn.Module):
+    def __init__(self, in_dim, out_dim, hidden_dims=None, dp_r=0.1):
+        if hidden_dims is None:
+            hidden_dims = []
         super().__init__()
-        self.d_model = d_model
-        self.heads = heads
-        self.dp_r = dp_r
+        dims = [in_dim] + hidden_dims + [out_dim]
+        layers = []
+        for i in range(len(dims) - 1):
+            layers.append(nn.Linear(dims[i], dims[i + 1]))
+            if i < len(dims) - 2:
+                layers.append(nn.LayerNorm(dims[i + 1]))
+                layers.append(nn.ReLU())
+                layers.append(nn.Dropout(dp_r))
+        self.net = nn.Sequential(*layers)
 
-        self.LN_e = nn.LayerNorm(d_model)
-        self.LN_n = nn.LayerNorm(d_model)
-        self.attGIN = AttnGIN(d_model, dp_r, heads)
-
-        self.LN_f = nn.LayerNorm(d_model)
-        self.ffn = FFN(d_model, dp_r=dp_r)
-
-        self.gamma_a = nn.Parameter(torch.tensor(0.0))
-        self.gamma_f = nn.Parameter(torch.tensor(0.0))
-
-    def forward(self, node, edge_index, edge_attr):
-        h_n = self.LN_n(node)
-        h_e = self.LN_e(edge_attr)
-        h = self.attGIN(h_n, edge_index, h_e)
-        node = node + self.gamma_a * h
-        h = self.ffn(self.LN_f(node))
-        return node + self.gamma_f * h
+    def forward(self, x):
+        return self.net(x)
 
 
-class AttnGINTFEncoder(nn.Module):
+class GATv2(nn.Module):
     def __init__(
         self,
-        node_dim: int,
-        edge_dim: int,
-        graph_dim: int,
+        d_model: int,
+        heads: int = 1,
+        dropout: float = 0.2,
+        negative_slope: float = 0.2,
+    ):
+        super().__init__()
+        assert d_model % heads == 0, (
+            f"d_model {d_model} must be divisible by heads {heads}"
+        )
+        self.d_model = d_model
+        self.heads = heads
+        self.head_dim = d_model // heads
+        self.negative_slope = negative_slope
+
+        self.lin = nn.Linear(d_model, d_model)
+        self.attn_weights = nn.Parameter(torch.Tensor(heads, self.head_dim * 2))
+        self.dropout = nn.Dropout(dropout)
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        gain = nn.init.calculate_gain("leaky_relu", self.negative_slope)
+        nn.init.xavier_normal_(self.lin.weight, gain=gain)
+        nn.init.xavier_normal_(self.attn_weights, gain=gain)
+        if self.lin.bias is not None:
+            nn.init.zeros_(self.lin.bias)
+
+    def forward(self, x, edge_index):
+        N = x.size(0)
+        edge_index, _ = add_self_loops(edge_index, num_nodes=N)
+        src_idx, dst_idx = edge_index[0], edge_index[1]
+        x_proj = self.lin(x).reshape(N, self.heads, self.head_dim)
+        x_src = x_proj[src_idx]
+        x_dst = x_proj[dst_idx]
+        concat = torch.cat([x_src, x_dst], dim=-1)
+        concat_act = F.leaky_relu(concat, self.negative_slope)
+        attn_score = torch.einsum("ehd,hd->eh", concat_act, self.attn_weights)
+        alpha = softmax(attn_score, dst_idx, num_nodes=N)  # [E, heads]
+        alpha = self.dropout(alpha)
+        weighted = x_src * alpha.unsqueeze(-1)
+        out = scatter(weighted, dst_idx, dim=0, dim_size=N, reduce="sum")
+        return out.view(N, self.heads * self.head_dim)  # [N, d_model]
+
+
+class GATv2Layer(nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        heads: int = 1,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        # self.gat = GATv2(d_model=d_model, heads=heads, dropout=dropout)
+        self.gat = GATv2Conv(
+            in_channels=d_model,
+            out_channels=d_model // heads,
+            heads=heads,
+            concat=True,
+            dropout=dropout,
+        )
+        self.ffn = FFN(d_model=d_model, dp_r=dropout)
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+
+    def forward(self, x, edge_index):
+        x = x + self.gat(self.norm1(x), edge_index)
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class SubstructureExtraction(nn.Module):
+    def __init__(
+        self,
         d_model: int,
         block_num: int,
         dp_r: float,
-        heads: int,
+        heads: int = 1,
     ):
         super().__init__()
-        self.node_dim = node_dim
-        self.edge_dim = edge_dim
-        self.graph_dim = graph_dim
-        self.d_model = d_model
-        self.block_num = block_num
-        self.heads = heads
-        self.dp_r = dp_r
-
-        self.node_proj = (
-            nn.Linear(node_dim, d_model) if node_dim != d_model else nn.Identity()
+        self.layers = nn.ModuleList(
+            [GATv2Layer(d_model, heads=heads, dropout=dp_r) for _ in range(block_num)]
         )
-        self.edge_proj = (
-            nn.Linear(edge_dim, d_model) if edge_dim != d_model else nn.Identity()
+        self.lin = nn.Linear(d_model, d_model)
+        self.layer_attn = nn.Sequential(
+            MLP(d_model, 1, [d_model // 2], dp_r=dp_r),
         )
-        self.graph_proj = (
-            nn.Linear(graph_dim, d_model) if graph_dim != d_model else nn.Identity()
-        )
-
-        self.score_gcn_list = nn.ModuleList(
-            [GCNConv(d_model, 1) for _ in range(block_num + 1)]
-        )
-
-        self.attn_gin_tfl_list = nn.ModuleList(
-            [
-                AttnGINTransformerLayer(d_model, dp_r=dp_r, heads=heads)
-                for _ in range(block_num)
-            ]
-        )
-        self.final_attn_gin = AttnGINTransformerLayer(d_model, dp_r=dp_r, heads=heads)
         self.dropout = nn.Dropout(dp_r)
 
-    def forward(self, batch_data):
-        node, edge_index, edge_attr, batch_index, graph_attr = (
-            batch_data.x,
-            batch_data.edge_index,
-            batch_data.edge_attr,
-            batch_data.batch,
-            batch_data.graph_attr,
-        )
-        node = self.node_proj(node)
-        edge_attr = self.edge_proj(edge_attr)
-        graph_attr = self.graph_proj(graph_attr)
-
+    def forward(self, node, edge_index):
         g_node = [node]
-        for layer in self.attn_gin_tfl_list:
-            node = layer(node, edge_index, edge_attr)
+        for layer in self.layers:
+            node = layer(node, edge_index)
             g_node.append(node)
         stack_nodes = torch.stack(g_node, dim=0)  # L+1, N, M
-        scores = torch.stack(
-            [
-                gcn(stack_nodes[i], edge_index).squeeze(-1)
-                for i, gcn in enumerate(self.score_gcn_list)
-            ],
-            dim=0,
-        )  # L+1, N
+        stack_nodes = self.lin(stack_nodes)
+        scores = self.layer_attn(stack_nodes).squeeze(-1)
         alpha = torch.softmax(scores, dim=0)  # L+1, N
         alpha = self.dropout(alpha)
-        final_node = torch.sum(stack_nodes * alpha.unsqueeze(-1), dim=0)
-        h = self.final_attn_gin(final_node, edge_index, edge_attr)
-
-        return Data(x=h, edge_index=edge_index, edge_attr=edge_attr, batch=batch_index)
+        h = torch.sum(stack_nodes * alpha.unsqueeze(-1), dim=0)
+        return h
 
 
-class PairClassifier(nn.Module):
+class CrossGraphSubstrureInteraction(nn.Module):
     def __init__(self, d_model: int = 64, dp_r: float = 0.1):
         super().__init__()
-        self.d_model = d_model
-        self.dp_r = dp_r
+        self.lin_h = nn.Linear(d_model, d_model)
+        self.lin_g = nn.Linear(d_model, d_model)
+        self.attn = MLP(d_model * 2, 1, [d_model], dp_r=dp_r)
+        self.dropout = nn.Dropout(dp_r)
 
-        self.score_gcn = GCNConv(d_model, 1)
-        self.o_mlp = nn.Sequential(
-            nn.Linear(d_model * 2, d_model),
-            nn.LayerNorm(d_model),
-            nn.ReLU(),
-            nn.Dropout(dp_r),
-        )
-        self.fusion_mlp = nn.Sequential(
-            nn.Linear(d_model * 2, d_model),
-            nn.LayerNorm(d_model),
-            nn.ReLU(),
-            nn.Dropout(dp_r),
-        )
-        self.weight_mlp = nn.Sequential(
-            nn.Linear(d_model * 2, d_model),
-            nn.ReLU(),
-            nn.Linear(d_model, 1),
-        )
-        self.final_norm = nn.LayerNorm(d_model)
+    def forward(self, g1, h2, batch2):
+        g1_proj = self.lin_g(g1)
+        h2_proj = self.lin_h(h2)
+        concat = torch.cat([g1_proj[batch2], h2_proj], dim=-1)
+        score = self.attn(concat)  # N D
+        alpha = softmax(score, batch2)  # per-graph softmax over N
+        alpha = self.dropout(alpha)
+        weighted_h2 = alpha * h2_proj  # [N_total, d_model]
+        out = scatter(weighted_h2, batch2, dim=0, reduce="sum")  # [B, d_model]
+        return out
+
+
+class Set2setReadout(nn.Module):
+    def __init__(self, d_model: int = 64, dp_r: float = 0.1):
+        super().__init__()
+        self.set2set = Set2Set(d_model, processing_steps=3)
+        self.lin = nn.Linear(2 * d_model, d_model)
+        self.dropout = nn.Dropout(dp_r)
+
+    def forward(self, x, batch):
+        out = self.set2set(x, batch)  # [B, 2*d_model]
+        out = self.dropout(out)
+        out = self.lin(out)  # [B, d_model]
+        return out
+
+
+class InteractionClassifier(nn.Module):
+    def __init__(self, d_model: int = 64, dp_r: float = 0.1):
+        super().__init__()
         self.head = nn.Sequential(
-            nn.Linear(d_model * 4, d_model * 2),
-            nn.LayerNorm(d_model * 2),
+            MLP(d_model * 4, d_model * 2, dp_r=dp_r),
             FFN(d_model * 2, dp_r=dp_r),
-            nn.Linear(d_model * 2, d_model),
-            nn.LayerNorm(d_model),
+            MLP(d_model * 2, d_model, dp_r=dp_r),
             FFN(d_model, dp_r=dp_r),
             nn.Linear(d_model, 1),
         )
 
-    def _gcn_readout(self, h, edge_index, batch_index):
-        score = self.score_gcn(h, edge_index).squeeze(-1)  # N
-        alpha = softmax(score, batch_index, num_nodes=h.size(0))  # N
-        return scatter(
-            h * alpha.unsqueeze(-1), batch_index, dim=0, reduce="sum"
-        )  # B, M
-
     def forward(self, d1, d2):
-        h1, edge_index1, batch1 = d1.x, d1.edge_index, d1.batch
-        h2, edge_index2, batch2 = d2.x, d2.edge_index, d2.batch
-
-        r1 = self._gcn_readout(h1, edge_index1, batch1)  # B, M
-        r2 = self._gcn_readout(h2, edge_index2, batch2)  # B, M
-
-        o = self.o_mlp(torch.cat([r1, r2], dim=-1))  # B, M
-
-        m1 = self.fusion_mlp(torch.cat([r1, o], dim=-1))  # B, M
-        m2 = self.fusion_mlp(torch.cat([r2, o], dim=-1))  # B, M
-
-        w1 = self.weight_mlp(torch.cat([h1, m1[batch1]], dim=-1)).squeeze(-1)  # N
-        w2 = self.weight_mlp(torch.cat([h2, m2[batch2]], dim=-1)).squeeze(-1)
-        a1 = softmax(w1, batch1, num_nodes=h1.size(0))
-        a2 = softmax(w2, batch2, num_nodes=h2.size(0))
-
-        fr1 = self.final_norm(
-            scatter(h1 * a1.unsqueeze(-1), batch1, dim=0, reduce="sum")
-        )
-        fr2 = self.final_norm(
-            scatter(h2 * a2.unsqueeze(-1), batch2, dim=0, reduce="sum")
-        )
-
-        x = torch.cat([fr1, fr2, torch.abs(fr1 - fr2), fr1 * fr2], dim=-1)
+        x = torch.cat([d1, d2, torch.abs(d1 - d2), d1 * d2], dim=-1)
         return self.head(x)  # B, 1
 
 
-class EarlyStop:
+class DDIModel(nn.Module):
     def __init__(
         self,
-        patience: int = 5,
-        mode: Literal["max", "min"] = "max",
-        min_delta: float = 1e-4,
+        node_dim: int,
+        d_model: int = 64,
+        block_num: int = 3,
+        dp_r: float = 0.1,
+        heads: int = 4,
     ):
-        self.patience = patience
-        self.mode = mode
+        super().__init__()
+        self.node_proj = (
+            MLP(node_dim, d_model, [d_model], dp_r=dp_r)
+            if node_dim != d_model
+            else nn.Identity()
+        )
+        self.sse = SubstructureExtraction(d_model, block_num, dp_r, heads)
+        self.readout = Set2setReadout(d_model, dp_r)
+        self.cgsi = CrossGraphSubstrureInteraction(d_model, dp_r)
+        self.compress = MLP(d_model * 2, d_model, [d_model * 2], dp_r=dp_r)
+        self.gate = nn.Sequential(MLP(d_model * 2, d_model, [d_model]), nn.Sigmoid())
+        self.head = InteractionClassifier(d_model, dp_r)
 
-        self.min_delta = min_delta
-        self.counter = 0
-        self.best_metric_val = None
-        self.early_stop = False
+    def forward(self, drug1, drug2):
+        node1, edge_index1, batch1 = drug1.x, drug1.edge_index, drug1.batch
+        node2, edge_index2, batch2 = drug2.x, drug2.edge_index, drug2.batch
 
-    def __call__(self, metric_value):
-        if self.best_metric_val is None:
-            is_improved = True
-        else:
-            if self.mode == "min":
-                is_improved = metric_value < self.best_metric_val - self.min_delta
-            else:
-                is_improved = metric_value > self.best_metric_val + self.min_delta
+        h1 = self.sse(self.node_proj(node1), edge_index1)
+        h2 = self.sse(self.node_proj(node2), edge_index2)
 
-        if is_improved:
-            self.counter = 0
-            self.best_metric_val = metric_value
-            self.early_stop = False
-        else:
-            self.counter += 1
-            if self.counter >= self.patience:
-                self.early_stop = True
+        g1 = self.readout(h1, batch1)
+        g2 = self.readout(h2, batch2)
 
-        return is_improved
+        g1_ = self.cgsi(g2, h1, batch1)
+        g2_ = self.cgsi(g1, h2, batch2)
+
+        c = self.compress(torch.cat([g1_, g2_], dim=-1))
+
+        gate_weight1 = self.gate(torch.cat([g1, c], dim=-1))
+        c1 = gate_weight1 * g1 + (1 - gate_weight1) * c
+
+        gate_weight2 = self.gate(torch.cat([g2, c], dim=-1))
+        c2 = gate_weight2 * g2 + (1 - gate_weight2) * c
+
+        return self.head(c1, c2)  # B, 1
 
 
-__all__ = ["AttnGINTFEncoder", "PairClassifier", "EarlyStop"]
+__all__ = ["DDIModel"]
