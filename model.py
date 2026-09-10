@@ -1,9 +1,8 @@
 import torch
-import torch.nn.functional as F
 from torch import nn
-from torch_geometric.nn import Set2Set
+from torch_geometric.nn import GlobalAttention
 from torch_geometric.nn.conv import GATv2Conv
-from torch_geometric.utils import add_self_loops, scatter, softmax
+from torch_geometric.utils import scatter, softmax
 
 
 class FFN(nn.Module):
@@ -32,62 +31,23 @@ class MLP(nn.Module):
         super().__init__()
         dims = [in_dim] + hidden_dims + [out_dim]
         layers = []
-        for i in range(len(dims) - 1):
-            layers.append(nn.Linear(dims[i], dims[i + 1]))
-            if i < len(dims) - 2:
-                layers.append(nn.LayerNorm(dims[i + 1]))
-                layers.append(nn.ReLU())
+        num_layers = len(dims) - 1
+        for i in range(num_layers):
+            in_d = dims[i]
+            out_d = dims[i + 1]
+            # 非输出层：Pre‑Norm，norm放linear前面
+            if i < num_layers - 1:
+                layers.append(nn.LayerNorm(in_d))
+                layers.append(nn.Linear(in_d, out_d))
+                layers.append(nn.SiLU())
                 layers.append(nn.Dropout(dp_r))
+            else:
+                # 输出层：只留Linear，不加norm/act/dropout
+                layers.append(nn.Linear(in_d, out_d))
         self.net = nn.Sequential(*layers)
 
     def forward(self, x):
         return self.net(x)
-
-
-class GATv2(nn.Module):
-    def __init__(
-        self,
-        d_model: int,
-        heads: int = 1,
-        dropout: float = 0.2,
-        negative_slope: float = 0.2,
-    ):
-        super().__init__()
-        assert d_model % heads == 0, (
-            f"d_model {d_model} must be divisible by heads {heads}"
-        )
-        self.d_model = d_model
-        self.heads = heads
-        self.head_dim = d_model // heads
-        self.negative_slope = negative_slope
-
-        self.lin = nn.Linear(d_model, d_model)
-        self.attn_weights = nn.Parameter(torch.Tensor(heads, self.head_dim * 2))
-        self.dropout = nn.Dropout(dropout)
-        self.reset_parameters()
-
-    def reset_parameters(self):
-        gain = nn.init.calculate_gain("leaky_relu", self.negative_slope)
-        nn.init.xavier_normal_(self.lin.weight, gain=gain)
-        nn.init.xavier_normal_(self.attn_weights, gain=gain)
-        if self.lin.bias is not None:
-            nn.init.zeros_(self.lin.bias)
-
-    def forward(self, x, edge_index):
-        N = x.size(0)
-        edge_index, _ = add_self_loops(edge_index, num_nodes=N)
-        src_idx, dst_idx = edge_index[0], edge_index[1]
-        x_proj = self.lin(x).reshape(N, self.heads, self.head_dim)
-        x_src = x_proj[src_idx]
-        x_dst = x_proj[dst_idx]
-        concat = torch.cat([x_src, x_dst], dim=-1)
-        concat_act = F.leaky_relu(concat, self.negative_slope)
-        attn_score = torch.einsum("ehd,hd->eh", concat_act, self.attn_weights)
-        alpha = softmax(attn_score, dst_idx, num_nodes=N)  # [E, heads]
-        alpha = self.dropout(alpha)
-        weighted = x_src * alpha.unsqueeze(-1)
-        out = scatter(weighted, dst_idx, dim=0, dim_size=N, reduce="sum")
-        return out.view(N, self.heads * self.head_dim)  # [N, d_model]
 
 
 class GATv2Layer(nn.Module):
@@ -102,6 +62,7 @@ class GATv2Layer(nn.Module):
         self.gat = GATv2Conv(
             in_channels=d_model,
             out_channels=d_model // heads,
+            edge_dim=d_model,
             heads=heads,
             concat=True,
             dropout=dropout,
@@ -110,98 +71,335 @@ class GATv2Layer(nn.Module):
         self.norm1 = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
 
-    def forward(self, x, edge_index):
-        x = x + self.gat(self.norm1(x), edge_index)
+    def forward(self, x, edge_index, edge_attr):
+        x = x + self.gat(self.norm1(x), edge_index, edge_attr)
         x = x + self.ffn(self.norm2(x))
         return x
 
 
-class SubstructureExtraction(nn.Module):
+class MultiScaleFusion(nn.Module):
     def __init__(
         self,
         d_model: int,
         block_num: int,
         dp_r: float,
-        heads: int = 1,
+        heads: int = 4,
     ):
         super().__init__()
+        print(type(block_num),block_num)
         self.layers = nn.ModuleList(
             [GATv2Layer(d_model, heads=heads, dropout=dp_r) for _ in range(block_num)]
         )
-        self.lin = nn.Linear(d_model, d_model)
-        self.layer_attn = nn.Sequential(
-            MLP(d_model, 1, [d_model // 2], dp_r=dp_r),
+        self.mlp = MLP(
+            in_dim=(block_num + 1) * d_model,
+            out_dim=d_model,
+            hidden_dims=[d_model * 2],
+            dp_r=dp_r,
         )
-        self.dropout = nn.Dropout(dp_r)
 
-    def forward(self, node, edge_index):
+    def forward(self, node, edge_index, edge_attr):
         g_node = [node]
         for layer in self.layers:
-            node = layer(node, edge_index)
+            node = layer(node, edge_index, edge_attr)
             g_node.append(node)
-        stack_nodes = torch.stack(g_node, dim=0)  # L+1, N, M
-        stack_nodes = self.lin(stack_nodes)
-        scores = self.layer_attn(stack_nodes).squeeze(-1)
-        alpha = torch.softmax(scores, dim=0)  # L+1, N
-        alpha = self.dropout(alpha)
-        h = torch.sum(stack_nodes * alpha.unsqueeze(-1), dim=0)
-        return h
+        concat = torch.cat(g_node, dim=-1)
+        return self.mlp(concat)
 
 
-class CrossGraphSubstrureInteraction(nn.Module):
-    def __init__(self, d_model: int = 64, dp_r: float = 0.1):
+class SubstructureTokenizer(nn.Module):
+    def __init__(
+        self,
+        d_model: int = 64,
+        num_substructures: int = 8,
+        dp_r: float = 0.1,
+    ):
         super().__init__()
-        self.lin_h = nn.Linear(d_model, d_model)
-        self.lin_g = nn.Linear(d_model, d_model)
-        self.attn = MLP(d_model * 2, 1, [d_model], dp_r=dp_r)
-        self.dropout = nn.Dropout(dp_r)
 
-    def forward(self, g1, h2, batch2):
-        g1_proj = self.lin_g(g1)
-        h2_proj = self.lin_h(h2)
-        concat = torch.cat([g1_proj[batch2], h2_proj], dim=-1)
-        score = self.attn(concat)  # N D
-        alpha = softmax(score, batch2)  # per-graph softmax over N
-        alpha = self.dropout(alpha)
-        weighted_h2 = alpha * h2_proj  # [N_total, d_model]
-        out = scatter(weighted_h2, batch2, dim=0, reduce="sum")  # [B, d_model]
-        return out
+        self.d_model = d_model
+        self.num_substructures = num_substructures
 
+        self.q_proj = nn.Linear(d_model, d_model)
 
-class Set2setReadout(nn.Module):
-    def __init__(self, d_model: int = 64, dp_r: float = 0.1):
-        super().__init__()
-        self.set2set = Set2Set(d_model, processing_steps=3)
-        self.lin = nn.Linear(2 * d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+
+        self.v_proj = nn.Linear(d_model, d_model)
+
+        self.sub_queries = nn.Parameter(torch.empty(num_substructures, d_model))
+        nn.init.xavier_uniform_(self.sub_queries)
+
+        self.norm = nn.LayerNorm(d_model)
+
         self.dropout = nn.Dropout(dp_r)
 
     def forward(self, x, batch):
-        out = self.set2set(x, batch)  # [B, 2*d_model]
-        out = self.dropout(out)
-        out = self.lin(out)  # [B, d_model]
+
+        x = self.norm(x)
+        D = self.d_model
+        B = int(batch.max()) + 1
+
+        q = self.q_proj(self.sub_queries)  # [K, D]
+
+        k = self.k_proj(x)  # [N, D]
+
+        v = self.v_proj(x)  # [N, D]
+
+        # [N, K]
+        score = (k @ q.transpose(0, 1)) / (D**0.5)
+
+        alpha = softmax(score, batch, num_nodes=B)  # [N, K]
+
+        alpha = alpha.clamp(min=1e-6)
+
+        weighted = alpha.unsqueeze(-1) * v.unsqueeze(1)
+        weighted = self.dropout(weighted)
+        out = scatter(weighted, batch, dim=0, dim_size=B, reduce="sum")  # [B, K, D]
+
         return out
 
 
-class InteractionClassifier(nn.Module):
-    def __init__(self, d_model: int = 64, dp_r: float = 0.1):
+class SelfAttentionSubstructureInteraction(nn.Module):
+    def __init__(
+        self,
+        d_model=64,
+        heads=4,
+        dp_r=0.1,
+    ):
         super().__init__()
-        self.head = nn.Sequential(
-            MLP(d_model * 4, d_model * 2, dp_r=dp_r),
-            FFN(d_model * 2, dp_r=dp_r),
-            MLP(d_model * 2, d_model, dp_r=dp_r),
-            FFN(d_model, dp_r=dp_r),
-            nn.Linear(d_model, 1),
+
+        self.attn = nn.MultiheadAttention(
+            embed_dim=d_model,
+            num_heads=heads,
+            dropout=dp_r,
+            batch_first=True,
         )
 
-    def forward(self, d1, d2):
-        x = torch.cat([d1, d2, torch.abs(d1 - d2), d1 * d2], dim=-1)
-        return self.head(x)  # B, 1
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+
+        self.ffn = FFN(
+            d_model=d_model,
+            dp_r=dp_r,
+        )
+
+    def forward(self, x):
+        # x: [B, K, D]
+        x_norm = self.norm1(x)
+        y, _ = self.attn(
+            x_norm,
+            x_norm,
+            x_norm,
+        )
+
+        x = x + y
+
+        x = x + self.ffn(self.norm2(x))
+
+        return x
+
+
+class CrossAttentionSubstructureInteraction(nn.Module):
+    def __init__(
+        self,
+        d_model=64,
+        heads=4,
+        dp_r=0.1,
+    ):
+        super().__init__()
+
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+
+        self.attn_1to2 = nn.MultiheadAttention(
+            embed_dim=d_model,
+            num_heads=heads,
+            dropout=dp_r,
+            batch_first=True,
+        )
+
+        # attn_2to1: drug2 的 substructures attend to drug1
+        self.attn_2to1 = nn.MultiheadAttention(
+            embed_dim=d_model,
+            num_heads=heads,
+            dropout=dp_r,
+            batch_first=True,
+        )
+
+        self.ffn1 = FFN(d_model=d_model, dp_r=dp_r)
+        self.ffn2 = FFN(d_model=d_model, dp_r=dp_r)
+
+    def forward(self, x1, x2):
+
+        x1_norm = self.norm1(x1)
+        x2_norm = self.norm1(x2)
+
+        y1, _ = self.attn_1to2(
+            query=x1_norm,
+            key=x2_norm,
+            value=x2_norm,
+        )
+
+        y2, _ = self.attn_2to1(
+            query=x2_norm,
+            key=x1_norm,
+            value=x1_norm,
+        )
+
+        x1 = x1 + y1
+        x2 = x2 + y2
+
+        # =====================
+        # FFN
+        # =====================
+
+        x1 = x1 + self.ffn1(self.norm2(x1))
+        x2 = x2 + self.ffn2(self.norm2(x2))
+
+        return x1, x2
+
+
+class PairwiseSubstructureInteraction(nn.Module):
+    def __init__(
+        self,
+        d_model=64,
+        dp_r=0.1,
+    ):
+        super().__init__()
+
+        # Pair feature:
+        # [x1, x2, |x1-x2|, x1*x2]
+        # 4D -> 2D -> D
+        self.pair_mlp = MLP(
+            in_dim=4 * d_model,
+            out_dim=d_model,
+            hidden_dims=[2 * d_model],
+            dp_r=dp_r,
+        )
+
+        # Pair importance score:
+        # D -> D -> 1
+        self.score = MLP(
+            in_dim=d_model,
+            out_dim=1,
+            hidden_dims=[d_model],
+            dp_r=dp_r,
+        )
+
+    def forward(self, x1, x2):
+        B, K, D = x1.shape
+        x1_pair = x1.unsqueeze(2).expand(-1, -1, K, -1)  # [B, K, K, D]
+        x2_pair = x2.unsqueeze(1).expand(-1, K, -1, -1)  # [B, K, K, D]
+        diff = torch.abs(x1_pair - x2_pair)
+        prod = x1_pair * x2_pair
+        pair = torch.cat(
+            [
+                x1_pair,
+                x2_pair,
+                diff,
+                prod,
+            ],
+            dim=-1,
+        )
+        pair = self.pair_mlp(pair)
+        score = self.score(pair).squeeze(-1).reshape(B, K * K)
+        weights = torch.softmax(
+            score,
+            dim=-1,
+        )
+        weights = weights.view(B, K, K).unsqueeze(-1)
+        weighted_pair = pair * weights
+        interaction = weighted_pair.sum(dim=(1, 2))
+        return interaction
+
+
+class AttentionReadout(nn.Module):
+    def __init__(self, d_model: int = 64, dp_r: float = 0.1):
+        super().__init__()
+        # gate_nn：把节点特征映射成注意力分数 [N,1]
+        gate_nn = MLP(d_model, 1, [d_model], dp_r)
+        self.pool = GlobalAttention(gate_nn=gate_nn)
+        self.out_norm = nn.LayerNorm(d_model)
+
+    def forward(self, x, batch):
+        out = self.pool(x, batch)  # [B, d_model]
+        out = self.out_norm(out)
+        return out
+
+
+class SubstructureReadout(nn.Module):
+    def __init__(
+        self,
+        d_model=64,
+        dp_r=0.1,
+    ):
+        super().__init__()
+
+        # 每个 substructure 的重要性打分
+
+        self.score = MLP(d_model, 1, [d_model], dp_r)
+        self.dropout = nn.Dropout(dp_r)
+        self.out_norm = nn.LayerNorm(d_model)
+
+    def forward(self, x):
+        score = self.score(x).squeeze(-1)
+
+        # 对 K 个 substructure 做 softmax
+        alpha = torch.softmax(score, dim=-1)
+
+        # [B, D]
+        out = torch.sum(alpha.unsqueeze(-1) * self.dropout(x), dim=1)
+        return self.out_norm(out)
+
+
+class DDIHead(nn.Module):
+    def __init__(
+        self,
+        d_model=64,
+        dp_r=0.1,
+    ):
+        super().__init__()
+
+        self.mlp = MLP(
+            in_dim=5 * d_model,
+            out_dim=d_model,
+            hidden_dims=[2 * d_model],
+            dp_r=dp_r,
+        )
+
+        self.out = nn.Linear(
+            d_model,
+            1,
+        )
+
+    def forward(
+        self,
+        g1,
+        g2,
+        interaction,
+    ):
+
+        pair_global = torch.cat(
+            [
+                g1,
+                g2,
+                torch.abs(g1 - g2),
+                g1 * g2,
+                interaction,
+            ],
+            dim=-1,
+        )
+
+        hidden = self.mlp(pair_global)
+
+        logit = self.out(hidden)
+
+        return logit
 
 
 class DDIModel(nn.Module):
     def __init__(
         self,
         node_dim: int,
+        edge_dim: int,
         d_model: int = 64,
         block_num: int = 3,
         dp_r: float = 0.1,
@@ -209,39 +407,70 @@ class DDIModel(nn.Module):
     ):
         super().__init__()
         self.node_proj = (
-            MLP(node_dim, d_model, [d_model], dp_r=dp_r)
-            if node_dim != d_model
-            else nn.Identity()
+            nn.Linear(node_dim, d_model) if node_dim != d_model else nn.Identity()
         )
-        self.sse = SubstructureExtraction(d_model, block_num, dp_r, heads)
-        self.readout = Set2setReadout(d_model, dp_r)
-        self.cgsi = CrossGraphSubstrureInteraction(d_model, dp_r)
-        self.compress = MLP(d_model * 2, d_model, [d_model * 2], dp_r=dp_r)
-        self.gate = nn.Sequential(MLP(d_model * 2, d_model, [d_model]), nn.Sigmoid())
-        self.head = InteractionClassifier(d_model, dp_r)
+
+        self.edge_proj = (
+            nn.Linear(edge_dim, d_model) if edge_dim != d_model else nn.Identity()
+        )
+        print(type(block_num),block_num)
+        self.msf = MultiScaleFusion(d_model, block_num, dp_r, heads)
+        self.st = SubstructureTokenizer(d_model, 8, dp_r)
+        self.sasi = SelfAttentionSubstructureInteraction(d_model, heads, dp_r)
+        self.casi = CrossAttentionSubstructureInteraction(d_model, heads, dp_r)
+        self.psi = PairwiseSubstructureInteraction(d_model, dp_r)
+
+        self.atom_readout = AttentionReadout(d_model, dp_r)
+        self.sub_readout = SubstructureReadout(d_model, dp_r)
+
+        self.gate = nn.Sequential(
+            MLP(d_model * 2, d_model, [d_model], dp_r), nn.Sigmoid()
+        )
+        self.head = DDIHead(d_model, dp_r)
 
     def forward(self, drug1, drug2):
-        node1, edge_index1, batch1 = drug1.x, drug1.edge_index, drug1.batch
-        node2, edge_index2, batch2 = drug2.x, drug2.edge_index, drug2.batch
+        node1, edge_index1, edge_attr1, batch1 = (
+            drug1.x,
+            drug1.edge_index,
+            drug1.edge_attr,
+            drug1.batch,
+        )
+        node2, edge_index2, edge_attr2, batch2 = (
+            drug2.x,
+            drug2.edge_index,
+            drug2.edge_attr,
+            drug2.batch,
+        )
+        node1 = self.node_proj(node1)
+        node2 = self.node_proj(node2)
+        edge_attr1 = self.edge_proj(edge_attr1)
+        edge_attr2 = self.edge_proj(edge_attr2)
+        h1 = self.msf(node1, edge_index1, edge_attr1)
+        h2 = self.msf(node2, edge_index2, edge_attr2)
 
-        h1 = self.sse(self.node_proj(node1), edge_index1)
-        h2 = self.sse(self.node_proj(node2), edge_index2)
+        g1_atom = self.atom_readout(h1, batch1)
+        g2_atom = self.atom_readout(h2, batch2)
 
-        g1 = self.readout(h1, batch1)
-        g2 = self.readout(h2, batch2)
+        s1 = self.st(h1, batch1)
+        s2 = self.st(h2, batch2)
 
-        g1_ = self.cgsi(g2, h1, batch1)
-        g2_ = self.cgsi(g1, h2, batch2)
+        s1_sa = self.sasi(s1)
+        s2_sa = self.sasi(s2)
 
-        c = self.compress(torch.cat([g1_, g2_], dim=-1))
+        g1_sub = self.sub_readout(s1_sa)
+        g2_sub = self.sub_readout(s2_sa)
 
-        gate_weight1 = self.gate(torch.cat([g1, c], dim=-1))
-        c1 = gate_weight1 * g1 + (1 - gate_weight1) * c
+        s1_ca, s2_ca = self.casi(s1_sa, s2_sa)
 
-        gate_weight2 = self.gate(torch.cat([g2, c], dim=-1))
-        c2 = gate_weight2 * g2 + (1 - gate_weight2) * c
+        I_12 = self.psi(s1_ca, s2_ca)
 
-        return self.head(c1, c2)  # B, 1
+        gate_weight1 = self.gate(torch.cat([g1_atom, g1_sub], dim=-1))
+        c1 = gate_weight1 * g1_atom + (1 - gate_weight1) * g1_sub
+
+        gate_weight2 = self.gate(torch.cat([g2_atom, g2_sub], dim=-1))
+        c2 = gate_weight2 * g2_atom + (1 - gate_weight2) * g2_sub
+
+        return self.head(c1, c2, I_12)  # B, 1
 
 
 __all__ = ["DDIModel"]

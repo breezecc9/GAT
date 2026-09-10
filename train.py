@@ -68,7 +68,8 @@ def _train_one_epoch(
                 f"    step {batch_counter + 1}/{total_batch} "
                 f"loss {(total_loss / (batch_counter + 1)).item():.4f} "
                 f"acc {(total_correct / total_num).item():.4f}",
-                flush=True,end="\r"
+                flush=True,
+                end="\r",
             )
     avg_loss = total_loss.item() / total_batch
     avg_acc = total_correct.item() / total_num
@@ -125,7 +126,7 @@ def _train(cfg: type[BaseConfig]):
     epochs = cfg.epochs
     lr = cfg.lr
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    
+
     set_seed(cfg.seed)
 
     input_root = os.path.join("./split-data", cfg.split_type + "-" + str(cfg.seed))
@@ -136,6 +137,7 @@ def _train(cfg: type[BaseConfig]):
 
     model = DDIModel(
         cfg.node_dim,
+        cfg.edge_dim,
         cfg.d_model,
         cfg.block_num,
         cfg.dp_r,
@@ -214,8 +216,8 @@ def _train(cfg: type[BaseConfig]):
                 criterion,
                 device,
             )
-            val_loss, val_acc, val_f1, val_auc, val_ap, val_prec, val_rec = (
-                _evaluate(model, val_loader, criterion, device)
+            val_loss, val_acc, val_f1, val_auc, val_ap, val_prec, val_rec = _evaluate(
+                model, val_loader, criterion, device
             )
         total_timer += timer.elapsed
 
@@ -302,6 +304,7 @@ def _test(cfg: type[BaseConfig]):
 
     model = DDIModel(
         cfg.node_dim,
+        cfg.edge_dim,
         cfg.d_model,
         cfg.block_num,
         cfg.dp_r,
