@@ -13,7 +13,7 @@ def main():
     p_train.add_argument(
         "configs",
         nargs="+",
-        help="One or more BaseConfig subclass names in the config module",
+        help="Experiment names, one per run; results go to ./task/<name>/",
     )
     p_train.set_defaults(func=lambda args: train(args))
 
