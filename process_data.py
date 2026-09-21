@@ -31,9 +31,10 @@ class DrugDataset(Dataset):
             data_list = [smiles_to_graph(smile) for smile in df["smile"]]
             torch.save(data_list, cache_path)
         self.drugs = torch.load(cache_path, weights_only=False)
+        self._len = len(self.drugs)
 
     def __len__(self):
-        return len(self.drugs)
+        return self._len
 
     def __getitem__(self, idx):
         return self.drugs[idx]
@@ -63,21 +64,23 @@ class ItcDataset(Dataset):
     def _load_itc(self):
         df = pd.read_csv(os.path.join(self.root, "raw", f"{self.type}-itc.csv"))
         return (
-            torch.from_numpy(df["drug1"].to_numpy(dtype=np.int64).copy()).long(),
-            torch.from_numpy(df["drug2"].to_numpy(dtype=np.int64).copy()).long(),
-            torch.from_numpy(df["label"].to_numpy(dtype=np.int64).copy()).long(),
+            df["drug1"].to_numpy(dtype=np.int64),
+            df["drug2"].to_numpy(dtype=np.int64),
+            df["label"].to_numpy(dtype=np.int64),
         )
 
     def _save_cache(self):
-        cache_path = os.path.join(self.root, "processed", f"{self.type}.pt")
+        cache_path = os.path.join(self.root, "processed", f"{self.type}.npz")
         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-        torch.save(self._load_itc(), cache_path)
+        drug1, drug2, label = self._load_itc()
+        np.savez(cache_path, drug1=drug1, drug2=drug2, label=label)
 
     def _load_cache(self):
-        cache_path = os.path.join(self.root, "processed", f"{self.type}.pt")
+        cache_path = os.path.join(self.root, "processed", f"{self.type}.npz")
         if not os.path.exists(cache_path):
             self._save_cache()
-        self.pos_tuple = torch.load(cache_path, weights_only=False)
+        with np.load(cache_path) as data:
+            self.pos_tuple = (data["drug1"], data["drug2"], data["label"])
 
     def __len__(self):
         return len(self.y)
@@ -100,87 +103,83 @@ class ItcDataset(Dataset):
         )
 
     def _build_sampler_context(self):
-            """向量化构建采样上下文，替代 Python 循环 + set"""
-            pos_df = pd.read_csv(os.path.join(self.root, "raw", "pos-itc.csv"))
-            ph = pos_df["drug1"].to_numpy(dtype=np.int64)
-            pt = pos_df["drug2"].to_numpy(dtype=np.int64)
-            pr = pos_df["label"].to_numpy(dtype=np.int64)
-            
-            self.n_rel = int(pr.max()) + 1
-            n_rel = self.n_rel
-            unique_rels = np.unique(pr)
-            
-            # 按关系分组统计唯一头尾实体数
-            h_count = np.zeros(n_rel, dtype=np.int64)
-            t_count = np.zeros(n_rel, dtype=np.int64)
-            for r in unique_rels:
-                mask = pr == r
-                h_count[r] = len(np.unique(ph[mask]))
-                t_count[r] = len(np.unique(pt[mask]))
-            
-            # 破坏头/尾的概率：按关系统计唯一头尾实体数（ConvE 那套伯努利采样）。
-            # counts==0 的关系不存在（关系都来自 pos-itc.csv），但仍给 0.5 兜底；
-            # 原来写成先 np.where 把 0 换成 1、再补一句 total==0 的赋值，那行永远
-            # 不会执行（total 已经被换过），是死代码。
-            counts = h_count + t_count
-            self.p_arr = np.divide(
-                t_count, counts, out=np.full(n_rel, 0.5), where=counts > 0
-            )
-            
-            # 预计算正样本编码，转 set 加速碰撞检测
-            self.pos_codes = set(np.unique((ph * self.n_drug + pt) * n_rel + pr))
+        pos_df = pd.read_csv(os.path.join(self.root, "raw", "pos-itc.csv"))
+        ph = pos_df["drug1"].to_numpy(dtype=np.int64)
+        pt = pos_df["drug2"].to_numpy(dtype=np.int64)
+        pr = pos_df["label"].to_numpy(dtype=np.int64)
+
+        self.n_rel = int(pr.max()) + 1
+        n_rel = self.n_rel
+        unique_rels = np.unique(pr)
+
+        # if self.type == "train":
+        #     ph, pt, pr = self.pos_tuple
+
+        h_count = np.zeros(n_rel, dtype=np.int64)
+        t_count = np.zeros(n_rel, dtype=np.int64)
+        for r in unique_rels:
+            mask = pr == r
+            h_count[r] = len(np.unique(ph[mask]))
+            t_count[r] = len(np.unique(pt[mask]))
+
+        counts = h_count + t_count
+        self.p_arr = np.divide(
+            t_count, counts, out=np.full(n_rel, 0.5), where=counts > 0
+        )
+
+        self.pos_codes = np.unique((ph * self.n_drug + pt) * n_rel + pr)
 
     def _sample_neg_triples(self, seed):
-            """向量化负采样，仅更新碰撞样本"""
-            rng = np.random.default_rng(seed)
-            pos_d1, pos_d2, pos_r = self.pos_tuple
-            h = np.repeat(pos_d1.numpy(), self.neg_ratio)
-            t = np.repeat(pos_d2.numpy(), self.neg_ratio)
-            r = np.repeat(pos_r.numpy(), self.neg_ratio)
-            
-            n_samples = len(h)
-            if n_samples == 0:
-                return h, t
-            
-            # 随机决定破坏头或尾
-            corrupt_head = rng.random(n_samples) < self.p_arr[r]
-            nh = rng.integers(0, self.n_drug, size=n_samples, dtype=np.int64)
-            nt = rng.integers(0, self.n_drug, size=n_samples, dtype=np.int64)
-            nt = np.where(corrupt_head, t, nt)
-            nh = np.where(corrupt_head, nh, h)
-            
-            # 碰撞检测与修正
-            for _ in range(64):
-                neg_codes = (nh * self.n_drug + nt) * self.n_rel + r
-                # bad = 撞上正样本 或 自环（drug1 == drug2）。正样本里没有 a==a
-                # （实测 0 行），自环属于分布外伪样本，实测每 epoch 约 65/134265 条。
-                bad = np.isin(neg_codes, list(self.pos_codes)) | (nh == nt)
-                n_bad = int(bad.sum())
-                
-                if n_bad == 0:
-                    break
-                
-                # 仅重新生成碰撞的样本
-                cand = rng.integers(0, self.n_drug, size=n_bad, dtype=np.int64)
-                bad_corrupt = corrupt_head[bad]
-                nh[bad] = np.where(bad_corrupt, cand, nh[bad])
-                nt[bad] = np.where(~bad_corrupt, cand, nt[bad])
-            else:
-                raise RuntimeError("negative sampling failed to converge")
-            
-            return nh, nt
+
+        rng = np.random.default_rng(seed)
+        pos_d1, pos_d2, pos_r = self.pos_tuple
+        h = np.repeat(pos_d1, self.neg_ratio)
+        t = np.repeat(pos_d2, self.neg_ratio)
+        r = np.repeat(pos_r, self.neg_ratio)
+
+        n_samples = len(h)
+        if n_samples == 0:
+            return h, t
+
+        # 随机决定破坏头或尾
+        corrupt_head = rng.random(n_samples) < self.p_arr[r]
+        nh = rng.integers(0, self.n_drug, size=n_samples, dtype=np.int64)
+        nt = rng.integers(0, self.n_drug, size=n_samples, dtype=np.int64)
+        nt = np.where(corrupt_head, t, nt)
+        nh = np.where(corrupt_head, nh, h)
+
+        for _ in range(64):
+            neg_codes = (nh * self.n_drug + nt) * self.n_rel + r
+            bad = np.isin(neg_codes, self.pos_codes) | (nh == nt)
+            n_bad = int(bad.sum())
+
+            if n_bad == 0:
+                break
+
+            cand = rng.integers(0, self.n_drug, size=n_bad, dtype=np.int64)
+            bad_corrupt = corrupt_head[bad]
+            nh[bad] = np.where(bad_corrupt, cand, nh[bad])
+            nt[bad] = np.where(~bad_corrupt, cand, nt[bad])
+        else:
+            raise RuntimeError("negative sampling failed to converge")
+
+        return nh, nt
 
     def resample(self, seed):
         nh, nt = self._sample_neg_triples(seed)
         pos_d1, pos_d2, pos_r = self.pos_tuple
-        self.d1 = torch.cat([pos_d1, torch.from_numpy(nh).long()])
-        self.d2 = torch.cat([pos_d2, torch.from_numpy(nt).long()])
-        self.label = torch.cat([pos_r, pos_r.repeat(self.neg_ratio)])
-        self.y = torch.cat(
-            [
-                torch.ones(len(pos_d1), dtype=torch.long),
-                torch.zeros(len(nh), dtype=torch.long),
-            ]
+        self.d1 = torch.from_numpy(np.concatenate((pos_d1, nh)))
+        self.d2 = torch.from_numpy(np.concatenate((pos_d2, nt)))
+        self.label = torch.from_numpy(
+            np.concatenate((pos_r, np.repeat(pos_r, self.neg_ratio)))
+        )
+        self.y = torch.from_numpy(
+            np.concatenate(
+                (
+                    np.ones(len(pos_d1), dtype=np.int64),
+                    np.zeros(len(nh), dtype=np.int64),
+                )
+            )
         )
 
 
@@ -227,7 +226,7 @@ ATOMS = [
 
 
 def split_data(
-    split_type: Literal["random", "cluster"] = "random",
+    split_type: Literal["random", "s1","s2"] = "random",
     ratio_tuple: tuple[float, float, float] = (0.6, 0.2, 0.2),
     seed=42,
 ):
@@ -248,7 +247,7 @@ def _pre_process(base_dir):
     drug2.columns = ["id", "smile"]
     drug = (
         pd.concat([drug1, drug2])
-        .drop_duplicates(subset=["id", "smile"], keep="first")
+        .drop_duplicates(subset=["id"], keep="first")
         .reset_index(drop=True)
     )
 
@@ -284,6 +283,10 @@ def _split_drugbank_random(base_dir, ratio_tuple, seed):
         part[["drug1", "drug2", "label"]].to_csv(
             os.path.join(base_dir, f"{name}-itc.csv"), index=False
         )
+
+# def _split_drugbank_s1(base_dir, ratio_tuple, seed):
+#     rng = np.random.default_rng(seed)
+
 
 
 def _one_hot_encoding(x, allowable_set):
@@ -373,4 +376,9 @@ def smiles_to_graph(smiles):
     return Data(x=x, edge_index=edge_index, edge_attr=edge_attr, graph_attr=graph_attr)
 
 
+if __name__ == "__main__":
+    print("---")
+    with Timer() as timer:
+        _pre_process("./data")
+    print(f"{timer.elapsed:.5f}", "秒")
 __all__ = ["DrugDataset", "ItcDataset", "Timer", "split_data"]
