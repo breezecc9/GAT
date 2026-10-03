@@ -74,4 +74,9 @@ CONFIGS = {
     "EPO100_BN3_K8_WSA_WCA_FG_WCSD_WSSMIC": RunConfig(epochs=100, gat_layers=3, num_substructures=8,itc_batch_size=1024,sub_div_w=0.02),
 }
 
+CONFIGS = {
+    "EPO100_BN3_K8_WSA_WCA_WSD": RunConfig(epochs=100, gat_layers=3, num_substructures=8,itc_batch_size=1024,sub_div_w=0.02),
+    "EPO100_BN3_K8_WOSA_WCA_WSD": RunConfig(epochs=100, gat_layers=3, num_substructures=8,itc_batch_size=1024,sub_div_w=0.02),
+    # "EPO100_BN3_K8_WSA_WCA_WSD": RunConfig(epochs=100, gat_layers=3, num_substructures=8,itc_batch_size=1024,sub_div_w=0.02),
+}
 __all__ = ["CONFIGS", "RunConfig"]
