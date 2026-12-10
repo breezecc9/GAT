@@ -468,6 +468,7 @@ class DDIModel(nn.Module):
         self.rel_emb = nn.Embedding(n_rel, d_model)
         self.node_proj = nn.Linear(node_dim, d_model)
         self.gat_encoder = GATEncoder(d_model, edge_dim, gat_layers, dp_r, heads)
+        self.atom_readout = AttentionReadout(d_model,dp_r)
         if self.w_double_view:
             self.st = SubstructureTokenizer(d_model, num_substructures, dp_r)
             self.isi = InnerSubstructureItc(d_model, heads, dp_r)
@@ -493,7 +494,8 @@ class DDIModel(nn.Module):
 
         x = self.node_proj(x)
         h = self.gat_encoder(x, edge_index, edge_attr)
-        g_atom = global_add_pool(x, batch)  # 求和池化
+        # g_atom = global_add_pool(x, batch)  # 求和池化
+        g_atom = self.atom_readout(x, batch) 
         if self.w_double_view:
             s, _ = self.st(h, batch)  # [2B, K, D]
 

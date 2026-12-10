@@ -367,7 +367,18 @@ CONFIGS = {
         double_view=False,
         ssmi=False,
     ),
-        "GAT_WDV": RunConfig(
+    "GAT_WDV": RunConfig(
+        epochs=100,
+        gat_layers=4,
+        itc_batch_size=1024,
+        d_model=64,
+        lr=1e-3,
+        num_substructures=16,
+        sub_div_w=0.02,
+        double_view=True,
+        ssmi=False,
+    ),
+    "GAT_WDV_WAR": RunConfig(
         epochs=100,
         gat_layers=4,
         itc_batch_size=1024,
