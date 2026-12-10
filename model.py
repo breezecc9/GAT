@@ -1,8 +1,9 @@
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch_geometric.nn import global_add_pool, global_mean_pool
 from torch_geometric.nn.aggr import AttentionalAggregation
-from torch_geometric.nn.conv import GATv2Conv
+from torch_geometric.nn.conv import GATConv, GATv2Conv
 from torch_geometric.utils import scatter, softmax
 
 
@@ -49,7 +50,7 @@ class MLP(nn.Module):
         return self.net(x)
 
 
-class GATv2Layer(nn.Module):
+class GATv2Layer1(nn.Module):
     def __init__(
         self,
         d_model: int,
@@ -74,6 +75,35 @@ class GATv2Layer(nn.Module):
     def forward(self, x, edge_index, edge_attr):
         x = x + self.gat(self.norm1(x), edge_index, edge_attr)
         x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class GATv2Layer(nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        edge_dim: int,
+        heads: int,
+        dp_r: float,
+    ):
+        super().__init__()
+        self.gat = GATv2Conv(
+            in_channels=d_model,
+            out_channels=d_model // heads,
+            edge_dim=edge_dim,
+            heads=heads,
+            concat=True,
+            dropout=dp_r,
+            add_self_loops=False,
+        )
+        self.dropout = nn.Dropout(dp_r)
+        self.norm = nn.LayerNorm(d_model)
+
+    def forward(self, x, edge_index, edge_attr):
+        h = self.gat(self.norm(x), edge_index, edge_attr)
+        h = F.elu(h)
+        h = self.dropout(h)
+        x = x + h
         return x
 
 
@@ -106,6 +136,70 @@ class GATEncoder(nn.Module):
 
 
 class SubstructureTokenizer(nn.Module):
+    def __init__(
+        self,
+        d_model: int = 64,
+        num_substructures: int = 8,
+        dp_r: float = 0.1,
+    ):
+        super().__init__()
+
+        self.d_model = d_model
+        self.num_substructures = num_substructures
+
+        self.q_proj = nn.Linear(d_model, d_model)
+
+        self.k_proj = nn.Linear(d_model, d_model)
+
+        self.v_proj = nn.Linear(d_model, d_model)
+
+        self.norm = nn.LayerNorm(d_model)
+        self.dropout = nn.Dropout(dp_r)
+
+        self.sub_queries = nn.Parameter(torch.empty(num_substructures, d_model))
+        nn.init.orthogonal_(self.sub_queries)
+        # nn.init.xavier_uniform_(self.sub_queries)
+        self.log_tau = nn.Parameter(torch.zeros(()))
+
+        self.register_buffer("last_alpha", None, persistent=False)
+
+    def sub_diversity_penalty(self, alpha=None):
+        if alpha is None:
+            alpha = self.last_alpha
+        if alpha is None:
+            raise RuntimeError("先调用一次 forward 才有 last_alpha")
+        a = nn.functional.normalize(alpha, dim=-1)  # [K, N]
+        K = a.shape[0]
+        if K < 2:
+            return alpha.sum() * 0.0  # 单 token 时退化为 0，但仍保留梯度
+        sim = a @ a.t()
+        return (sim.sum() - sim.diagonal().sum()) / (K * (K - 1))
+
+    def forward(self, x, batch):
+
+        x = self.norm(x)
+        B = int(batch.max()) + 1
+        q = self.q_proj(self.sub_queries)
+        k = self.k_proj(x)
+        q = F.normalize(q, dim=-1)
+        k = F.normalize(k, dim=-1)
+        v = self.v_proj(x)
+
+        tau = torch.exp(self.log_tau)
+        # tau = 1
+        score = q @ k.transpose(0, 1) / tau  # [K, N]
+        alpha = softmax(score, batch, num_nodes=B, dim=-1)  # [K, N]
+        self.last_alpha = alpha
+        weighted = alpha.unsqueeze(-1) * v.unsqueeze(0)
+        weighted = self.dropout(weighted)
+        out = scatter(
+            weighted.transpose(0, 1), batch, dim=0, dim_size=B, reduce="sum"
+        )  # [B, K, D]
+
+        return out, alpha
+
+
+class SubstructureTokenizer1(nn.Module):
     def __init__(
         self,
         d_model: int = 64,
@@ -209,7 +303,6 @@ class InnerSubstructureItc(nn.Module):
 class AttentionReadout(nn.Module):
     def __init__(self, d_model: int = 64, dp_r: float = 0.1):
         super().__init__()
-        # gate_nn：把节点特征映射成注意力分数 [N,1]
         gate_nn = MLP(d_model, 1, [d_model], dp_r)
         self.pool = AttentionalAggregation(gate_nn=gate_nn)
         self.out_norm = nn.LayerNorm(d_model)
@@ -238,22 +331,20 @@ class SubstructureReadout(nn.Module):
         return self.out_norm(out)
 
 
-class DDIHead(nn.Module):
-    """把两侧的分子表示与两侧的 pair 表示拼成 pair-level 特征。
-
-    in_dim = 4 * d_model (g1, g2, |g1-g2|, g1*g2) + 2 * (2 * d_model) (P1, P2)
-           = 8 * d_model。P1/P2 各占一个槽位，d1/d2 的方向信息靠槽位顺序保留。
-    """
-
-    def __init__(
-        self,
-        d_model=64,
-        dp_r=0.1,
-    ):
+class SubstructureAddReadout(nn.Module):
+    def __init__(self, d_model=64, dp_r=0.1):
         super().__init__()
 
+    def forward(self, x):
+        return torch.sum(x, dim=1)  # x: [B, N, d_model] -> [B, d_model]
+
+
+class DDIHead(nn.Module):
+    def __init__(self, d_model=64, dp_r=0.1, w_ssmi=True):
+        super().__init__()
+        self.w_ssmi = w_ssmi
         self.mlp = MLP(
-            in_dim=4 * d_model + 2 * (2 * d_model),
+            in_dim=4 * d_model + 2 * (2 * d_model) if self.w_ssmi else 4 * d_model,
             out_dim=d_model,
             hidden_dims=[2 * d_model],
             dp_r=dp_r,
@@ -263,53 +354,37 @@ class DDIHead(nn.Module):
         self,
         g1,
         g2,
-        p1,
-        p2,
+        p1=None,
+        p2=None,
     ):
-        pair_global = torch.cat(
-            [
-                g1,
-                g2,
-                torch.abs(g1 - g2),
-                g1 * g2,
-                p1,
-                p2,
-            ],
-            dim=-1,
-        )
+        if self.w_ssmi:
+            assert p1 is not None and p2 is not None, "w_ssmi=True时，p1和p2不能为空"
+            pair_global = torch.cat(
+                [
+                    g1,
+                    g2,
+                    torch.abs(g1 - g2),
+                    g1 * g2,
+                    p1,
+                    p2,
+                ],
+                dim=-1,
+            )
+        else:
+            pair_global = torch.cat(
+                [
+                    g1,
+                    g2,
+                    torch.abs(g1 - g2),
+                    g1 * g2,
+                ],
+                dim=-1,
+            )
 
         return self.mlp(pair_global)
 
 
 class SubstructureMatchingInteraction(nn.Module):
-    """
-    有向子结构匹配交互。
-
-    输入:
-        s1: [B, K, D]   query / source
-        s2: [B, K, D]   key-value / target
-
-    输出:
-        P: [B, 2D]
-
-    方向性:
-        P1 = SSMI(s1, s2)   # drug1 -> drug2
-        P2 = SSMI(s2, s1)   # drug2 -> drug1
-
-    结构:
-        Pre-Norm
-            ↓
-        Cross Attention
-            ↓
-        Residual + LayerNorm
-            ↓
-        [s1, matched, |s1-matched|, s1*matched]
-            ↓
-        K 维 attention pooling
-            ↓
-        4D -> 2D
-    """
-
     def __init__(
         self,
         d_model: int = 64,
@@ -384,23 +459,21 @@ class DDIModel(nn.Module):
         dp_r: float,
         heads: int,
         num_substructures: int,
+        w_double_view: bool = False,
+        w_ssmi: bool = False,
     ):
         super().__init__()
-
+        self.w_double_view = w_double_view
+        self.w_ssmi = w_ssmi
         self.rel_emb = nn.Embedding(n_rel, d_model)
-
         self.node_proj = nn.Linear(node_dim, d_model)
-
         self.gat_encoder = GATEncoder(d_model, edge_dim, gat_layers, dp_r, heads)
-        self.st = SubstructureTokenizer(d_model, num_substructures, dp_r)
-        self.isi = InnerSubstructureItc(d_model, heads, dp_r)
-
-        self.ssmi = SubstructureMatchingInteraction(d_model, heads, dp_r)
-        self.atom_readout = AttentionReadout(d_model, dp_r)
-        self.sub_readout = SubstructureReadout(d_model, dp_r)
-
-        self.gate = nn.Sequential(MLP(d_model * 2, 1, [d_model], dp_r), nn.Sigmoid())
-        self.head = DDIHead(d_model, dp_r)
+        if self.w_double_view:
+            self.st = SubstructureTokenizer(d_model, num_substructures, dp_r)
+            self.isi = InnerSubstructureItc(d_model, heads, dp_r)
+            self.sub_readout = SubstructureReadout(d_model, dp_r)
+            self.mlp = MLP(d_model * 2, d_model, [d_model], dp_r)
+        self.head = DDIHead(d_model, dp_r, w_ssmi)
 
     def forward(self, drug1, drug2, label):
         B = drug1.num_graphs
@@ -416,25 +489,98 @@ class DDIModel(nn.Module):
             dim=1,
         )
         edge_attr = torch.cat([drug1.edge_attr, drug2.edge_attr], dim=0)
-        batch = torch.cat([drug1.batch, drug2.batch + B], dim=0)  # 分子 id 也偏移
+        batch = torch.cat([drug1.batch, drug2.batch + B], dim=0)  # 分子 id 偏移
 
         x = self.node_proj(x)
         h = self.gat_encoder(x, edge_index, edge_attr)
-        g_atom = self.atom_readout(h, batch)  # [2B, D]
+        g_atom = global_add_pool(x, batch)  # 求和池化
+        if self.w_double_view:
+            s, _ = self.st(h, batch)  # [2B, K, D]
 
-        s, _ = self.st(h, batch)  # [2B, K, D]
+            s_isi = self.isi(s)  # [2B, K, D]
+            g_sub = self.sub_readout(s_isi)  # [2B, D]
+            c = self.mlp(torch.cat([g_atom, g_sub], dim=-1))  # [2B, D]
+            c1, c2 = c[:B], c[B:]
+        else:
+            c1, c2 = g_atom[:B], g_atom[B:]
+        P1, P2 = None, None
+        return (self.head(c1, c2, P1, P2) * self.rel_emb(label)).sum(dim=-1)
 
-        # s_isi = self.isi(s)  # [2B, K, D]
-        s_isi = s
-        g_sub = self.sub_readout(s_isi)  # [2B, D]
+    def sub_diversity_penalty(self):
+        return self.st.sub_diversity_penalty()
 
-        w = self.gate(torch.cat([g_atom, g_sub], dim=-1))  # [2B, D]
-        c = w * g_atom + (1 - w) * g_sub  # [2B, D]
 
-        P = self.ssmi(s_isi, torch.roll(s_isi, shifts=B, dims=0))  # [2B, 2 * d_model]
+class DDIModel1(nn.Module):
+    def __init__(
+        self,
+        node_dim: int,
+        edge_dim: int,
+        d_model: int,
+        n_rel: int,
+        gat_layers: int,
+        dp_r: float,
+        heads: int,
+        num_substructures: int,
+        w_double_view: bool = False,
+        w_ssmi: bool = False,
+    ):
+        super().__init__()
+        self.w_double_view = w_double_view
+        self.w_ssmi = w_ssmi
 
-        c1, c2 = c[:B], c[B:]
-        P1, P2 = P[:B], P[B:]
+        self.rel_emb = nn.Embedding(n_rel, d_model)
+
+        self.node_proj = nn.Linear(node_dim, d_model)
+        self.gat_encoder = GATEncoder(d_model, edge_dim, gat_layers, dp_r, heads)
+        # self.atom_readout = AttentionReadout(d_model, dp_r)
+
+        if self.w_double_view:
+            self.st = SubstructureTokenizer(d_model, num_substructures, dp_r)
+            self.isi = InnerSubstructureItc(d_model, heads, dp_r)
+            self.sub_readout = SubstructureReadout(d_model, dp_r)
+            self.mlp = MLP(d_model * 2, d_model, [d_model], dp_r)
+        if self.w_ssmi:
+            self.ssmi = SubstructureMatchingInteraction(d_model, heads, dp_r)
+        self.head = DDIHead(d_model, dp_r, w_ssmi)
+
+    def forward(self, drug1, drug2, label):
+        B = drug1.num_graphs
+        assert B == drug2.num_graphs, "两个药物 batch 的分子数必须相同"
+
+        # ---- 合并两张图 ----
+        x = torch.cat([drug1.x, drug2.x], dim=0)
+        edge_index = torch.cat(
+            [
+                drug1.edge_index,
+                drug2.edge_index + drug1.x.size(0),  # drug2 的节点索引整体偏移
+            ],
+            dim=1,
+        )
+        edge_attr = torch.cat([drug1.edge_attr, drug2.edge_attr], dim=0)
+        batch = torch.cat([drug1.batch, drug2.batch + B], dim=0)  # 分子 id 偏移
+
+        x = self.node_proj(x)
+        h = self.gat_encoder(x, edge_index, edge_attr)
+        g_atom = global_add_pool(x, batch)  # 求和池化
+
+        # g_atom = self.atom_readout(h, batch)  # [2B, D]
+
+        if self.w_double_view:
+            s, _ = self.st(h, batch)  # [2B, K, D]
+
+            # s_isi = self.isi(s)  # [2B, K, D]
+            # s_isi = s
+            g_sub = self.sub_readout(s)  # [2B, D]
+            global_add_pool(x, batch)
+            c = self.mlp(torch.cat([g_atom, g_sub], dim=-1))  # [2B, D]
+            c1, c2 = c[:B], c[B:]
+        else:
+            c1, c2 = g_atom[:B], g_atom[B:]
+        P1, P2 = None, None
+        if self.w_ssmi:
+            P = self.ssmi(s, torch.roll(s, shifts=B, dims=0))  # [2B, 2 * d_model]
+
+            P1, P2 = P[:B], P[B:]
 
         return (self.head(c1, c2, P1, P2) * self.rel_emb(label)).sum(dim=-1)
 

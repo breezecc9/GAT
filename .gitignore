@@ -12,5 +12,6 @@ wheels/
 .vscode/
 task/
 split-data/
-data/
-
+docs/
+torchinductor_*/
+torch_geometric*

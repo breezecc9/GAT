@@ -318,16 +318,6 @@ def _atom_features(atom, explicit_H=True, use_chirality=False):
     # In case of explicit hydrogen(QM8, QM9), avoid calling `GetTotalNumHs`
     if explicit_H:
         results = results + _one_hot_encoding(atom.GetTotalNumHs(), [0, 1, 2, 3, 4])
-    if use_chirality:
-        try:
-            results = (
-                results
-                + _one_hot_encoding(atom.GetProp("_CIPCode"), ["R", "S"])
-                + [atom.HasProp("_ChiralityPossible")]
-            )
-        except:
-            results = results + [False, False] + [atom.HasProp("_ChiralityPossible")]
-
     return results
 
 

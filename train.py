@@ -38,6 +38,8 @@ def _build_model(cfg: RunConfig, device: torch.device):
         dp_r=cfg.dp_r,
         heads=cfg.heads,
         num_substructures=cfg.num_substructures,
+        w_double_view=cfg.double_view,
+        w_ssmi=cfg.ssmi,
     ).to(device)
 
 
