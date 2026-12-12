@@ -49,12 +49,10 @@ def _train_one_epoch(
     optimizer,
     criterion,
     device,
-    div_w: float = 0.0,
 ):
     model.train()
     pin_mem = device.type == "cuda"
     total_loss = torch.zeros((), device=device)
-    total_div = torch.zeros((), device=device)
     total_correct = torch.zeros((), dtype=torch.long, device=device)
     total_num = 0
     total_batch = len(train_loader)
@@ -71,12 +69,6 @@ def _train_one_epoch(
         logits = model(d1, d2, label)
         loss = criterion(logits, y.float())
 
-        # 子结构 alpha 多样性正则：需要在 forward 之后再取（last_alpha）
-        div = torch.zeros((), device=device)
-        if div_w > 0.0:
-            div = model.sub_diversity_penalty()
-            loss = loss + div_w * div
-
         loss.backward()
         optimizer.step()
 
@@ -85,22 +77,19 @@ def _train_one_epoch(
             preds = (prob > 0.5).long()
             total_correct.add_((preds == y).sum())
             total_loss.add_(loss.detach())
-            total_div.add_(div.detach())
         total_num += y.numel()
 
         if (batch_counter + 1) % print_every == 0:
             print(
                 f"    step {batch_counter + 1}/{total_batch} "
                 f"loss {(total_loss / (batch_counter + 1)).item():.4f} "
-                f"div {(total_div / (batch_counter + 1)).item():.4f} "
                 f"acc {(total_correct / total_num).item():.4f}",
                 flush=True,
                 end="\r",
             )
     avg_loss = total_loss.item() / total_batch
-    avg_div = total_div.item() / total_batch
     avg_acc = total_correct.item() / total_num
-    return avg_loss, avg_acc, avg_div
+    return avg_loss, avg_acc
 
 
 def _evaluate(
@@ -214,7 +203,6 @@ def _train(cfg: RunConfig):
         "f1",
         "auc",
         "ap",
-        "sub_div",
         "elapsed",
     ]
     res_file = open(res_path, "w", newline="", encoding="utf-8")
@@ -236,13 +224,12 @@ def _train(cfg: RunConfig):
         train_dataset.resample(cfg.seed + current_epoch)
 
         with Timer() as timer:
-            train_loss, train_acc, train_div = _train_one_epoch(
+            train_loss, train_acc = _train_one_epoch(
                 model,
                 train_loader,
                 optimizer,
                 criterion,
                 device,
-                div_w=cfg.sub_div_w,
             )
             (
                 val_loss,
@@ -266,13 +253,8 @@ def _train(cfg: RunConfig):
             val_f1,
             val_auc,
             val_ap,
-            train_div,
             total_timer,
         ]
-        # 防止列数与表头错位（曾出现过 18 列表头只写 11 列的空列问题）
-        assert len(row) == len(res_columns), (
-            f"metric.csv 列数不匹配：写入 {len(row)} 列，表头 {len(res_columns)} 列"
-        )
         res_writer.writerow(row)
         res_file.flush()
 
@@ -283,7 +265,6 @@ def _train(cfg: RunConfig):
             f"acc {train_acc:.4f}/{val_acc:.4f} | "
             f"auc {val_auc:.4f} ap {val_ap:.4f} f1 {val_f1:.4f} "
             f"prec {val_prec:.4f} rec {val_rec:.4f} | "
-            f"sub_div {train_div:.4f} | "
             f"{timer.elapsed:.1f}s",
             flush=True,
         )
