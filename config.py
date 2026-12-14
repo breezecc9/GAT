@@ -53,10 +53,30 @@ CONFIGS = {
         double_view=True,
         ssmi=False,
     ),
+    "GAT_WDV_WOSA": RunConfig(
+        epochs=100,
+        gat_layers=4,
+        itc_batch_size=1024,
+        d_model=64,
+        lr=1e-3,
+        num_substructures=16,
+        double_view=True,
+        ssmi=False,
+    ),
+    "GAT_WDV_WSSMI": RunConfig(
+        epochs=100,
+        gat_layers=4,
+        itc_batch_size=1024,
+        d_model=64,
+        lr=1e-3,
+        num_substructures=16,
+        double_view=True,
+        ssmi=True,
+    ),
 }
 
 
-CONFIGS = {
+CONFIGS_ = {
     "HP_Layer1": RunConfig(
         epochs=100,
         gat_layers=1,
@@ -190,7 +210,7 @@ CONFIGS = {
     "HP_DM128_Layer1": RunConfig(
         epochs=100,
         gat_layers=4,
-        itc_batch_size=1024,
+        itc_batch_size=512,
         d_model=128,
         lr=1e-3,
         num_substructures=16,
@@ -200,7 +220,7 @@ CONFIGS = {
     "HP_DM128_Layer2": RunConfig(
         epochs=100,
         gat_layers=2,
-        itc_batch_size=1024,
+        itc_batch_size=512,
         d_model=128,
         lr=1e-3,
         num_substructures=16,
@@ -210,7 +230,7 @@ CONFIGS = {
     "HP_DM128_Layer3": RunConfig(
         epochs=100,
         gat_layers=3,
-        itc_batch_size=1024,
+        itc_batch_size=512,
         d_model=128,
         lr=1e-3,
         num_substructures=16,
@@ -220,7 +240,7 @@ CONFIGS = {
     "HP_DM128_Layer4": RunConfig(
         epochs=100,
         gat_layers=4,
-        itc_batch_size=1024,
+        itc_batch_size=512,
         d_model=128,
         lr=1e-3,
         num_substructures=16,
@@ -230,7 +250,7 @@ CONFIGS = {
     "HP_DM128_Layer5": RunConfig(
         epochs=100,
         gat_layers=5,
-        itc_batch_size=1024,
+        itc_batch_size=512,
         d_model=128,
         lr=1e-3,
         num_substructures=16,

@@ -395,9 +395,8 @@ class DDIModel(nn.Module):
         else:
             g1, g2 = g_atom[:B], g_atom[B:]
         P1, P2 = None, None
-        # c = None
         if self.w_ssmi:
-            P = self.ssmi(s, torch.roll(s, shifts=B, dims=0))  # [2B, 2 * d_model]
+            P = self.ssmi(s_isi, torch.roll(s_isi, shifts=B, dims=0))  # [2B, 2 * d_model]
             P1, P2 = P[:B], P[B:]
         return (self.head(g1, g2, P1, P2) * self.rel_emb(label)).sum(dim=-1)
 
