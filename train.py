@@ -205,7 +205,7 @@ def _train(cfg: RunConfig):
         "ap",
         "elapsed",
     ]
-    res_file = open(res_path, "w", newline="", encoding="utf-8")
+    res_file = open(res_path, "w", newline="", encoding="utf-8")  # noqa: SIM115
     res_writer = csv.writer(res_file)
     res_writer.writerow(res_columns)
     res_file.flush()

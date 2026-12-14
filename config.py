@@ -107,16 +107,6 @@ CONFIGS_ = {
         double_view=True,
         ssmi=True,
     ),
-    "HP_Layer4": RunConfig(
-        epochs=100,
-        gat_layers=4,
-        itc_batch_size=1024,
-        d_model=64,
-        lr=1e-3,
-        num_substructures=16,
-        double_view=True,
-        ssmi=True,
-    ),
     "HP_Layer5": RunConfig(
         epochs=100,
         gat_layers=5,
