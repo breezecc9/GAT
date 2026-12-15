@@ -63,6 +63,16 @@ CONFIGS = {
         double_view=True,
         ssmi=False,
     ),
+    "GAT_WDV_WOGLb": RunConfig(
+        epochs=100,
+        gat_layers=4,
+        itc_batch_size=1024,
+        d_model=64,
+        lr=1e-3,
+        num_substructures=16,
+        double_view=True,
+        ssmi=False,
+    ),
     "GAT_WDV_WSSMI": RunConfig(
         epochs=100,
         gat_layers=4,
@@ -76,7 +86,7 @@ CONFIGS = {
 }
 
 
-CONFIGS_ = {
+CONFIGS = {
     "HP_Layer1": RunConfig(
         epochs=100,
         gat_layers=1,
@@ -197,53 +207,36 @@ CONFIGS_ = {
         double_view=True,
         ssmi=True,
     ),
-    "HP_DM128_Layer1": RunConfig(
+    "HP_Num_Head2": RunConfig(
         epochs=100,
         gat_layers=4,
-        itc_batch_size=512,
-        d_model=128,
+        itc_batch_size=1024,
+        d_model=64,
         lr=1e-3,
         num_substructures=16,
+        heads=2,
         double_view=True,
         ssmi=True,
     ),
-    "HP_DM128_Layer2": RunConfig(
-        epochs=100,
-        gat_layers=2,
-        itc_batch_size=512,
-        d_model=128,
-        lr=1e-3,
-        num_substructures=16,
-        double_view=True,
-        ssmi=True,
-    ),
-    "HP_DM128_Layer3": RunConfig(
-        epochs=100,
-        gat_layers=3,
-        itc_batch_size=512,
-        d_model=128,
-        lr=1e-3,
-        num_substructures=16,
-        double_view=True,
-        ssmi=True,
-    ),
-    "HP_DM128_Layer4": RunConfig(
+    "HP_Num_Head4": RunConfig(
         epochs=100,
         gat_layers=4,
-        itc_batch_size=512,
-        d_model=128,
+        itc_batch_size=1024,
+        d_model=64,
         lr=1e-3,
         num_substructures=16,
+        heads=4,
         double_view=True,
         ssmi=True,
     ),
-    "HP_DM128_Layer5": RunConfig(
+    "HP_Num_Head8": RunConfig(
         epochs=100,
-        gat_layers=5,
-        itc_batch_size=512,
-        d_model=128,
+        gat_layers=4,
+        itc_batch_size=1024,
+        d_model=64,
         lr=1e-3,
         num_substructures=16,
+        heads=8,
         double_view=True,
         ssmi=True,
     ),

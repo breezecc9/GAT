@@ -362,6 +362,7 @@ class DDIModel(nn.Module):
             self.isi = InnerSubstructureItc(d_model, heads, dp_r)
             self.sub_readout = SubstructureAddReadout(d_model, dp_r)
             self.mlp = MLP(d_model * 2, d_model, [d_model], dp_r)
+            # self.mlp = MLP(d_model , d_model, [d_model], dp_r)
         if self.w_ssmi:
             self.ssmi = SubstructureMatchingInteraction(d_model, heads, dp_r)
         self.head = DDIHead(d_model, dp_r, w_ssmi)
@@ -391,12 +392,15 @@ class DDIModel(nn.Module):
             s_isi = self.isi(s)  # [2B, K, D]
             g_sub = self.sub_readout(s_isi)  # [2B, D]
             g = self.mlp(torch.cat([g_atom, g_sub], dim=-1))  # [2B, D]
+            # g = self.mlp(torch.cat([g_sub], dim=-1))  # [2B, D]
             g1, g2 = g[:B], g[B:]
         else:
             g1, g2 = g_atom[:B], g_atom[B:]
         P1, P2 = None, None
         if self.w_ssmi:
-            P = self.ssmi(s_isi, torch.roll(s_isi, shifts=B, dims=0))  # [2B, 2 * d_model]
+            P = self.ssmi(
+                s_isi, torch.roll(s_isi, shifts=B, dims=0)
+            )  # [2B, 2 * d_model]
             P1, P2 = P[:B], P[B:]
         return (self.head(g1, g2, P1, P2) * self.rel_emb(label)).sum(dim=-1)
 

@@ -91,6 +91,23 @@ def vertical_bar_chart(df: pd.DataFrame, save_path):
     plt.close(fig)
 
 
+def loss_chart(df: pd.DataFrame, save_path):
+    cols = ["train_loss", "val_loss"]
+    labels = ["Train Loss ","Val Loss"]
+    fig, ax = plt.subplots(figsize=(8, 6))
+    for i in range(len(cols)):
+        ax.plot(df["epoch"], df[cols[i]],label = labels[i])
+    ax.legend(
+        loc="upper right",
+        frameon=False,
+    )
+    fig.savefig(
+        save_path,
+        dpi=300,
+    )
+    plt.close(fig)
+
+
 def draw_chart(file_name: str, type: str):
     input_file = os.path.join("./exdata", f"{file_name}.csv")
     save_dir = os.path.join("./exdata")
@@ -100,12 +117,17 @@ def draw_chart(file_name: str, type: str):
         line_chart(df, os.path.join(save_dir, f"{file_name}.png"))
     elif type == "vertical bar":
         vertical_bar_chart(df, os.path.join(save_dir, f"{file_name}.png"))
+    elif type == "loss":
+        loss_chart(df,os.path.join(save_dir, f"{file_name}.png"))
 
 
 if __name__ == "__main__":
     line_task = ["HP-Layer", "HP-NumK"]
     vertical_bar_task = ["HP-LR", "HP-BS"]
+    loss_task = ["loss"]
     for task in line_task:
         draw_chart(task, "line")
     for task in vertical_bar_task:
         draw_chart(task, "vertical bar")
+    # for task in loss_task:
+    #     draw_chart(task, "loss")
