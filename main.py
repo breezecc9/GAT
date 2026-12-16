@@ -1,7 +1,7 @@
 import argparse
 
 from process_data import split_data
-from train import run_train
+from train import run_test, run_train
 
 
 def main():
@@ -16,6 +16,15 @@ def main():
         help="Experiment names, one per run; results go to ./task/<name>/",
     )
     p_train.set_defaults(func=lambda args: train(args))
+
+    # ---- test ----
+    p_test = sub.add_parser("test", help="Evaluate trained model on test set")
+    p_test.add_argument(
+        "configs",
+        nargs="+",
+        help="Experiment names, one per run; reads ./task/<name>/model.pt",
+    )
+    p_test.set_defaults(func=lambda args: test(args))
 
     # ---- split-data ----
     p_split = sub.add_parser("split", help="Split raw data into train/val/test")
@@ -53,6 +62,10 @@ def main():
 
 def train(args):
     run_train(configs=args.configs)
+
+
+def test(args):
+    run_test(configs=args.configs)
 
 
 if __name__ == "__main__":

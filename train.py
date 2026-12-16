@@ -338,8 +338,8 @@ def _test(cfg: RunConfig):
         neg_ratio=run_cfg.neg_ratio,
         seed=run_cfg.seed,
         drug_set=drug_set,
-        cold=cfg.cold,
-        cold_split=cfg.cold_split,
+        cold=run_cfg.cold,
+        cold_split=run_cfg.cold_split,
     )
     test_loader = DataLoader(
         test_dataset,
@@ -392,4 +392,14 @@ def run_train(configs: list[str]):
         _test(run_cfg)
 
 
-__all__ = ["run_train"]
+def run_test(configs: list[str]):
+    unknown = [n for n in configs if n not in CONFIGS]
+    if unknown:
+        raise SystemExit(f"unknown config {unknown}; available: {sorted(CONFIGS)}")
+    for cfg_name in configs:
+        run_cfg = replace(CONFIGS[cfg_name], name=cfg_name)
+        print(f"===== test {cfg_name} =====", flush=True)
+        _test(run_cfg)
+
+
+__all__ = ["run_train", "run_test"]
