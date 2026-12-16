@@ -155,10 +155,22 @@ def _train(cfg: RunConfig):
 
     drug_set = DrugDataset(input_root)
     train_dataset = ItcDataset(
-        input_root, "train", neg_ratio=cfg.neg_ratio, seed=cfg.seed, drug_set=drug_set
+        input_root,
+        "train",
+        neg_ratio=cfg.neg_ratio,
+        seed=cfg.seed,
+        drug_set=drug_set,
+        cold=cfg.cold,
+        cold_split=cfg.cold_split,
     )
     val_dataset = ItcDataset(
-        input_root, "val", neg_ratio=cfg.neg_ratio, seed=cfg.seed, drug_set=drug_set
+        input_root,
+        "val",
+        neg_ratio=cfg.neg_ratio,
+        seed=cfg.seed,
+        drug_set=drug_set,
+        cold=cfg.cold,
+        cold_split=cfg.cold_split,
     )
 
     cfg = replace(cfg, n_rel=train_dataset.n_rel)
@@ -210,11 +222,14 @@ def _train(cfg: RunConfig):
     res_writer.writerow(res_columns)
     res_file.flush()
 
+    scenario = f"cold-start-{cfg.cold_split}" if cfg.cold else "warm-start"
     print(
         f"[{task_name}] device={device} workers={cfg.num_workers} "
-        f"epochs={epochs} lr={lr} n_rel={cfg.n_rel}",
+        f"epochs={epochs} lr={lr} n_rel={cfg.n_rel} "
+        f"scenario={scenario}",
         flush=True,
     )
+    
     total_timer = 0
     best_val_ap = None
     best_epoch = None
@@ -318,7 +333,13 @@ def _test(cfg: RunConfig):
 
     drug_set = DrugDataset(root)
     test_dataset = ItcDataset(
-        root, "test", neg_ratio=run_cfg.neg_ratio, seed=run_cfg.seed, drug_set=drug_set
+        root,
+        "test",
+        neg_ratio=run_cfg.neg_ratio,
+        seed=run_cfg.seed,
+        drug_set=drug_set,
+        cold=cfg.cold,
+        cold_split=cfg.cold_split,
     )
     test_loader = DataLoader(
         test_dataset,

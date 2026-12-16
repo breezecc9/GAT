@@ -34,8 +34,6 @@ def line_chart(df: pd.DataFrame, save_path):
             marker=markers[i % len(markers)],
         )
 
-    if df.columns[0] == "Layers":
-        ax.set_title("Dim = 64", fontsize=16, pad=20)
 
     ax.set_xticks(x_positions)
     ax.set_xticklabels(df[df.columns[0]])
@@ -97,6 +95,8 @@ def loss_chart(df: pd.DataFrame, save_path):
     fig, ax = plt.subplots(figsize=(8, 6))
     for i in range(len(cols)):
         ax.plot(df["epoch"], df[cols[i]],label = labels[i])
+    ax.set_xlabel("Epochs", fontsize=12)
+    ax.set_ylabel("Loss", fontsize=12)
     ax.legend(
         loc="upper right",
         frameon=False,
@@ -122,12 +122,12 @@ def draw_chart(file_name: str, type: str):
 
 
 if __name__ == "__main__":
-    line_task = ["HP-Layer", "HP-NumK"]
+    line_task = ["HP-Layer", "HP-NumK","HP-Head"]
     vertical_bar_task = ["HP-LR", "HP-BS"]
     loss_task = ["loss"]
     for task in line_task:
         draw_chart(task, "line")
     for task in vertical_bar_task:
         draw_chart(task, "vertical bar")
-    # for task in loss_task:
-    #     draw_chart(task, "loss")
+    for task in loss_task:
+        draw_chart(task, "loss")

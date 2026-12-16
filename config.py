@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -6,8 +7,10 @@ class RunConfig:
     name: str = "default"
 
     # data / split
-    split_type: str = "random"
+    split_type: Literal["random", "cluster"] = "random"
     seed: int = 42
+    cold: bool = False
+    cold_split: Literal["s1", "s2"] = "s1"
 
     # model
     node_dim: int = 69
@@ -73,6 +76,16 @@ CONFIGS = {
         double_view=True,
         ssmi=False,
     ),
+    "GAT_WDV_WOGLb_WOISI": RunConfig(
+        epochs=100,
+        gat_layers=4,
+        itc_batch_size=1024,
+        d_model=64,
+        lr=1e-3,
+        num_substructures=16,
+        double_view=True,
+        ssmi=False,
+    ),
     "GAT_WDV_WSSMI": RunConfig(
         epochs=100,
         gat_layers=4,
@@ -83,10 +96,23 @@ CONFIGS = {
         double_view=True,
         ssmi=True,
     ),
+    "GAT_WDV_WSSMI_WCOLDS1": RunConfig(
+        epochs=100,
+        gat_layers=4,
+        itc_batch_size=1024,
+        d_model=64,
+        lr=1e-3,
+        num_substructures=16,
+        double_view=True,
+        ssmi=True,
+        split_type="cluster",
+        cold=True,
+        cold_split="s1"
+    ),
 }
 
 
-CONFIGS = {
+CONFIGS_ = {
     "HP_Layer1": RunConfig(
         epochs=100,
         gat_layers=1,
